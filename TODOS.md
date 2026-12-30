@@ -36,6 +36,7 @@
 - [x] **M2 wave averaging.** Check C = 14.3455, pitch amplitude 0.785 rad, bias 0, beam σ = 0.005 rad against a high-resolution or independent integral (≈0.05665385 capture). The 256-phase result differs by ≈1.17 × 10⁻⁵, within the existing 10⁻⁴ absolute tolerance. Label reported maxima as sample-specific and the σ floor as a modeling choice. Solar disk radius and Gaussian standard deviation are different quantities. (`f71dbc5`, `635ba70`, `a120a0f`)
 - [x] Clear `TD-06` while updating the M2 specifications and tests (`f71dbc5`).
 - [x] Run fresh-context **Physics & Mojo FFI Critic** audit (resolved all 3 `boiler.py` edge-case blockers in `180c394`; received unconditional Critic **PASS**, `46/46` `pytest`, `ruff`, `mypy src tests` clean) and post V&V summary table on Draft PR #2
+- [x] Resolve Astra M2 review findings & Critic re-audit (`9415d0e`, `e2b1c51`): globally convergent cold-start cascade + pure-scalar 1-D bracketed forward-march fallback + flash-infeasibility guard (`<= 3.14e-12` across 200 randomized corners), continuous accepted-trajectory extrema/margin/activity tracking (`PHYSICS_SPEC.md` §§4.3–4.4 & `docs/ARCHITECTURE.md` §4.3), unified pre-solve FFI validation in `boiler.py` & `presets.py`, `DD-08` marine-life bio-safety item, and 54-test V&V suite (`ruff`, `mypy src tests` clean; unconditional Critic **PASS**)
 - [ ] **Gate:** Receive Astra / Varun review sign-off and squash-merge PR #2 into `main`
 
 ### Milestone 2.5 — Mojo 1.3.0 AVX2 SIMD Shared-Library Kernels (`milestone/m2.5-mojo-simd`)
