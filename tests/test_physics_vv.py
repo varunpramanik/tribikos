@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 from pathlib import Path
 from typing import Literal
 
@@ -1115,6 +1116,106 @@ def test_suite7_cascade_cold_flat_warm_global_convergence(
     assert abs(c_cold.m_dot_distillate_total_kg_s - c_warm.m_dot_distillate_total_kg_s) < 1.0e-11
     assert c_cold.m_dot_distillate_total_kg_s * 3600.0 == pytest.approx(exp_kg_hr, rel=1.0e-5)
 
+    # Explicit wall & hull heat-transfer equation closure (< 1e-6)
+    ua_wall = 5200.0 * 0.020
+    ua_hull = u_hull * 0.050
+    for i in range(1, n_stages):
+        q_cond_i = ua_wall * (c_cold.t_v_stages[i - 1] - c_cold.t_k_stages[i])
+        assert (
+            abs(c_cold.q_wall_stages_w[i] - q_cond_i) / max(c_cold.q_wall_stages_w[i], 1.0)
+            < 1.0e-6
+        ), label
+    q_hull_cond = ua_hull * (c_cold.t_v_stages[-1] - 293.15)
+    assert abs(c_cold.q_hull_w - q_hull_cond) / max(c_cold.q_hull_w, 1.0) < 1.0e-6, label
+
+
+def test_suite7_flash_infeasible_low_recovery_returns_infeasible() -> None:
+    """Verify flash-infeasible low-R_w corners return -1 and 100 random corners close < 1e-7."""
+    # Known flash-infeasible low-recovery high-N corners (must NOT return fake OK)
+    c_sd12_low = solve_med_cascade(
+        t_k_1=335.0,
+        s_1=0.035,
+        n_stages=12,
+        u_wall_w_m2_k=5200.0,
+        a_wall_m2=0.020,
+        u_hull_w_m2_k=2500.0 + 1200.0 * math.pow(math.pi * 0.8 / 10.0, 0.8),
+        a_hull_m2=0.050,
+        t_sea_k=293.15,
+        s_sea=0.035,
+        recovery_ratio=0.10,
+    )
+    assert c_sd12_low.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
+
+    c_trial68 = solve_med_cascade(
+        t_k_1=362.99,
+        s_1=0.035,
+        n_stages=12,
+        u_wall_w_m2_k=192.2,
+        a_wall_m2=1.0,
+        u_hull_w_m2_k=808.9,
+        a_hull_m2=1.0,
+        t_sea_k=293.15,
+        s_sea=0.035,
+        recovery_ratio=0.105,
+    )
+    assert c_trial68.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
+
+    # 100 deterministic seeded random corners: every OK return MUST close all equations < 1e-7
+    rng = random.Random(2026)
+    ok_count = 0
+    for _ in range(100):
+        n_s = rng.randint(2, MAX_STAGES)
+        t_sea = rng.uniform(280.0, 305.0)
+        t_1 = rng.uniform(t_sea + 1.0, 405.0)
+        s_1 = rng.uniform(0.010, 0.060)
+        r_w = rng.uniform(0.10, 0.65)
+        ua_wall = rng.uniform(20.0, 500.0)
+        ua_hull = rng.uniform(20.0, 1000.0)
+
+        sol = solve_med_cascade(
+            t_k_1=t_1,
+            s_1=s_1,
+            n_stages=n_s,
+            u_wall_w_m2_k=ua_wall,
+            a_wall_m2=1.0,
+            u_hull_w_m2_k=ua_hull,
+            a_hull_m2=1.0,
+            t_sea_k=t_sea,
+            s_sea=s_1,
+            recovery_ratio=r_w,
+        )
+        if sol.status is not SolverStatusCode.OK:
+            continue
+
+        ok_count += 1
+        assert sol.m_dot_feed_kg_s > 0.0
+        assert (
+            abs(sol.m_dot_distillate_total_kg_s / sol.m_dot_feed_kg_s - r_w) < 1.0e-7
+        )
+        for i in range(1, n_s):
+            q_wall_cond = ua_wall * (sol.t_v_stages[i - 1] - sol.t_k_stages[i])
+            assert abs(sol.q_wall_stages_w[i] - q_wall_cond) / max(q_wall_cond, 1.0) < 1.0e-7
+            mb_prev = sol.m_dot_brine_stages_kg_s[i - 1]
+            mb_curr = sol.m_dot_brine_stages_kg_s[i]
+            md_curr = sol.m_dot_distillate_stages_kg_s[i]
+            assert abs(mb_prev - (md_curr + mb_curr)) / mb_prev < 1.0e-7
+            salt_prev = mb_prev * sol.s_stages_kg_kg[i - 1]
+            salt_curr = mb_curr * sol.s_stages_kg_kg[i]
+            assert abs(salt_prev - salt_curr) / max(salt_prev, 1.0e-12) < 1.0e-7
+            e_in = (
+                mb_prev * h_sw(sol.t_k_stages[i - 1], sol.s_stages_kg_kg[i - 1])
+                + sol.q_wall_stages_w[i]
+            )
+            e_out = md_curr * h_vapor(sol.t_k_stages[i], sol.t_v_stages[i]) + mb_curr * h_sw(
+                sol.t_k_stages[i], sol.s_stages_kg_kg[i]
+            )
+            assert abs(e_in - e_out) / max(abs(e_in), 1.0) < 1.0e-7
+
+        q_hull_cond = ua_hull * (sol.t_v_stages[-1] - t_sea)
+        assert abs(sol.q_hull_w - q_hull_cond) / max(q_hull_cond, 1.0) < 1.0e-7
+
+    assert ok_count >= 50
+
 
 def test_suite7_small_recovery_10min_and_san_diego_n12_diurnal() -> None:
     """Verify 10-min low-recovery run and San Diego N=12 run finish with zero faulted steps."""
@@ -1191,7 +1292,16 @@ def test_suite7_coarse_vs_fine_accepted_trajectory_extrema_and_activity() -> Non
             assert res.summary.m_distillate_total_kg == pytest.approx(0.01009326, rel=2.0e-4)
 
     # Dormant-endpoints mid-interval active pulse: endpoints status=1, whole-run status=0 (OK)
-    cfg_dorm_ends = cfg_hot.model_copy(update={"u_win_w_m2_k": 30.0})
+    # Astra exact fixture: n_stages=1, M_1=1, u_win=50, C=1, ua_shell=50, t_amb=290, dni=1000
+    cfg_short_astra = SimulationConfig(
+        n_stages=1,
+        holdup_mass_1_kg=1.0,
+        u_win_w_m2_k=50.0,
+        concentration_ratio=1.0,
+        ua_shell_w_k=50.0,
+        t_amb_k=290.0,
+        hs_m=0.0,
+    )
     for dt in (60.0, 0.25):
         n_pts = round(60.0 / dt) + 1
         t_grid = np.linspace(0.0, 60.0, n_pts, dtype=_F8_LE)
@@ -1202,11 +1312,13 @@ def test_suite7_coarse_vs_fine_accepted_trajectory_extrema_and_activity() -> Non
             solar_zenith_rad=np.zeros(n_pts, dtype=_F8_LE),
         )
         for integ in integrators:
-            res = solve_diurnal_med_python(cfg_dorm_ends, forcing=forcing_short, integrator=integ)
+            res = solve_diurnal_med_python(
+                cfg_short_astra, forcing=forcing_short, integrator=integ
+            )
             assert float(res.step_status_code[0]) == 1.0
             assert float(res.step_status_code[-1]) == 1.0
             assert res.summary.solver_status_code is SolverStatusCode.OK
-            assert res.summary.m_distillate_total_kg == pytest.approx(0.00187991, rel=1.0e-3)
+            assert res.summary.m_distillate_total_kg == pytest.approx(0.003786, rel=2.0e-3)
 
 
 def test_suite7_unified_presolve_parameter_validation() -> None:

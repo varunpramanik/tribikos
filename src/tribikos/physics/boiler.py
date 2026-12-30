@@ -748,15 +748,17 @@ def solve_diurnal_med_python(
                             break
 
                         y_next = y_cur + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                        # Evaluate RHS at y_next first so FSAL cache updates Stages 2..N
+                        # scaling margins & s_max inside validate_and_record_accepted at zero cost.
+                        dy_end, bad_end = evaluate_rhs_trial(t_sub + h, y_next)
                         ok_next, t_next_s, s_next_s = validate_and_record_accepted(
-                            y_next, skip_safe_cascade=True
+                            y_next, allow_fsal_cache=(not bad_end), skip_safe_cascade=True
                         )
                         if not ok_next:
                             interval_faulted = True
                             break
 
                         # Cubic Hermite midpoint & local-peak refinement on [t_sub, t_sub + h]
-                        dy_end, bad_end = evaluate_rhs_trial(t_sub + h, y_next)
                         dy_end_use = k4 if bad_end else dy_end
                         y_mid = _hermite_eval(0.5, h, y_cur, k1, y_next, dy_end_use)
                         h1_prev = float(y_cur[_IDX_H_1])

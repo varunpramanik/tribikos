@@ -613,8 +613,9 @@ def _solve_cascade_bracketed_shooting(
     m_hi = max(1.0e-9, (h0 / (avg_x * 2.2e6 * r_th_total)) * 1.5)
     m_hi_cap = max(1.0, dt_total * max(ua_wall, ua_hull) / (1.0e5 * max(avg_x, 1.0e-4)))
 
-    bracketed = False
-    h_hi = -1.0
+    have_true_bracket = False
+    hit_infeas_wall = False
+    h_hi = 0.0
     for _ in range(40):
         ci, xi, yi, ti, si, bi, tvi, lati = _solve_inner_x1_for_feed(
             m_dot_f=m_hi,
@@ -626,16 +627,15 @@ def _solve_cascade_bracketed_shooting(
             recovery_ratio=recovery_ratio,
         )
         if ci != 0:
-            # m_hi already exceeded feasible temperature/flash envelope -> valid upper bracket
-            h_hi = -dt_total
-            bracketed = True
+            # m_hi exceeded the feasible flash / temperature envelope before H crossed zero
+            hit_infeas_wall = True
             break
         h_val = (tvi[n_stages - 1] - t_sea_k) - m_hi * xi[n_stages - 1] * lati[
             n_stages - 1
         ] * inv_ua_hull
         if h_val <= 0.0:
             h_hi = h_val
-            bracketed = True
+            have_true_bracket = True
             break
         m_lo = m_hi
         h_lo = h_val
@@ -643,15 +643,73 @@ def _solve_cascade_bracketed_shooting(
         if m_hi > m_hi_cap * 1.0e4:
             break
 
-    if not bracketed:
+    # If the upper probe hit the downstream brine-flashing ceiling (ci != 0),
+    # bisect to locate either a true sign-change bracket or the flash boundary m_f_flash_max.
+    if hit_infeas_wall and not have_true_bracket:
+        feas_lo = m_lo
+        h_feas_lo = h_lo
+        infeas_hi = m_hi
+        feas_sol: tuple[
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+            list[float],
+        ] | None = None
+        for _ in range(60):
+            mid = 0.5 * (feas_lo + infeas_hi)
+            cm, xm, ym, tm, sm, bm, tvm, latm = _solve_inner_x1_for_feed(
+                m_dot_f=mid,
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                ua_wall=ua_wall,
+                t_sea_k=t_sea_k,
+                recovery_ratio=recovery_ratio,
+            )
+            if cm != 0:
+                infeas_hi = mid
+            else:
+                h_mid = (tvm[n_stages - 1] - t_sea_k) - mid * xm[n_stages - 1] * latm[
+                    n_stages - 1
+                ] * inv_ua_hull
+                if h_mid <= 0.0:
+                    m_lo = feas_lo
+                    h_lo = h_feas_lo
+                    m_hi = mid
+                    h_hi = h_mid
+                    have_true_bracket = True
+                    break
+                feas_lo = mid
+                h_feas_lo = h_mid
+                feas_sol = (xm, ym, tm, sm, bm, tvm, latm)
+
+            if infeas_hi - feas_lo <= 1.0e-12 * max(1.0e-12, infeas_hi):
+                break
+
+        if not have_true_bracket:
+            # At m_f_flash_max, if H is still strictly positive, no positive-x_1 root exists
+            if (
+                feas_sol is not None
+                and feas_lo > 0.0
+                and abs(h_feas_lo) <= 1.0e-7 * max(1.0, dt_total)
+            ):
+                xm, ym, tm, sm, bm, tvm, latm = feas_sol
+                return 0, feas_lo, xm, ym, tm, sm, bm, tvm, latm
+            return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
+
+    if not have_true_bracket:
         return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
 
-    # 3. Safeguarded secant-bisection (Illinois) on [m_lo, m_hi]
+    # 3. Safeguarded secant-bisection (Illinois) on true sign-change bracket [m_lo, m_hi]
     fa = h_lo
     fb = h_hi
     a = m_lo
     b = m_hi
     best_m = 0.0
+    best_fc = math.inf
     best_sol: tuple[
         list[float],
         list[float],
@@ -663,7 +721,7 @@ def _solve_cascade_bracketed_shooting(
     ] | None = None
 
     for it in range(90):
-        if fb < 0.0 and fa > 0.0 and abs(fb - fa) > 1.0e-15 and it % 4 != 3:
+        if fb <= 0.0 and fa > 0.0 and abs(fb - fa) > 1.0e-15 and it % 4 != 3:
             c = b - fb * (b - a) / (fb - fa)
             if not (a + 1.0e-4 * (b - a) < c < b - 1.0e-4 * (b - a)):
                 c = 0.5 * (a + b)
@@ -680,30 +738,39 @@ def _solve_cascade_bracketed_shooting(
             recovery_ratio=recovery_ratio,
         )
         if cc != 0:
+            # Never forge a fake negative fb; shrink upper bracket only
             b = c
-            fb = -dt_total
+            if (b - a) <= 1.0e-13 * max(1.0e-12, b):
+                break
             continue
 
         fc = (tvc[n_stages - 1] - t_sea_k) - c * xc[n_stages - 1] * latc[
             n_stages - 1
         ] * inv_ua_hull
-        best_m = c
-        best_sol = (xc, yc, tc, sc, bc, tvc, latc)
+        if abs(fc) < abs(best_fc):
+            best_m = c
+            best_fc = fc
+            best_sol = (xc, yc, tc, sc, bc, tvc, latc)
 
-        if abs(fc) <= 1.0e-11 or (b - a) <= 1.0e-13 * max(1.0e-12, b):
-            return 0, best_m, xc, yc, tc, sc, bc, tvc, latc
+        if abs(fc) <= 1.0e-11:
+            return 0, c, xc, yc, tc, sc, bc, tvc, latc
+        if (b - a) <= 1.0e-13 * max(1.0e-12, b):
+            break
 
         if fc > 0.0:
             a = c
             fa = fc
-            if fb > -dt_total:
-                fb *= 0.5
+            fb *= 0.5
         else:
             b = c
             fb = fc
             fa *= 0.5
 
-    if best_sol is not None and best_m > 0.0:
+    if (
+        best_sol is not None
+        and best_m > 0.0
+        and abs(best_fc) <= 1.0e-7 * max(1.0, dt_total)
+    ):
         xc, yc, tc, sc, bc, tvc, latc = best_sol
         return 0, best_m, xc, yc, tc, sc, bc, tvc, latc
     return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
@@ -1054,6 +1121,38 @@ def solve_med_cascade(
 
     q_wall_list = [0.0] + [m_dot_d[i - 1] * latent_cur[i - 1] for i in range(1, n_stages)]
     q_hull = m_dot_d[n_stages - 1] * latent_cur[n_stages - 1]
+
+    # 7. Universal final physical closure invariant (recovery, walls, hull)
+    if x_cur[0] <= 0.0 or abs(sum(x_cur) - recovery_ratio) > 1.0e-7:
+        return _infeasible_solution(
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
+        )
+    for i in range(1, n_stages):
+        q_wall_cond = ua_wall * (t_v_cur[i - 1] - t_k[i])
+        if abs(q_wall_list[i] - q_wall_cond) > 1.0e-6 * max(q_wall_list[i], 1.0):
+            return _infeasible_solution(
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
+            )
+    q_hull_cond = ua_hull * (t_v_cur[n_stages - 1] - t_sea_k)
+    if abs(q_hull - q_hull_cond) > 1.0e-6 * max(q_hull, 1.0):
+        return _infeasible_solution(
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
+        )
 
     scaling_stages = (
         tuple(
