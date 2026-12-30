@@ -6,24 +6,27 @@ This document is the authoritative mathematical contract for **Tribikos**. Both 
 
 ## 1. Internal SI Unit Convention & Constants
 
-All public solver interfaces, state vectors, and FFI buffers operate strictly in **base SI units**. Conversions to $^{\circ}\text{C}$ or $\text{g/kg}$ occur only as local variables inside empirical correlation bodies or at the UI display layer.
+All public solver interfaces, state vectors, and FFI buffers operate strictly in **base SI units**. Conversions to $^{\circ}\text{C}$, $\text{g/kg}$, or liters ($\text{L}$, $\text{L/m}^2\text{/day}$) occur exclusively as local variables inside empirical correlation bodies or at the API/UI display serialization boundary.
 
 | Quantity | Symbol | Internal SI Unit | Valid Tribikos Domain |
 | :--- | :--- | :--- | :--- |
 | Absolute Temperature | $T_K$ | $\text{K}$ ($T_C = T_K - 273.15$) | $[278.15,\; 408.15]\text{ K}$ ($5^\circ\text{C}\text{ to }135^\circ\text{C}$) |
+| Vapor Saturation Temperature | $T_v$ | $\text{K}$ ($T_v = T_K - \text{BPE}$) | $[275.15,\; 410.15]\text{ K}$ ($2^\circ\text{C}\text{ to }137^\circ\text{C}$) |
 | Salinity (Mass Fraction) | $s$ | $\text{kg}_{\text{salt}}/\text{kg}_{\text{sw}}$ ($S_{\text{g/kg}} = 1000\,s$) | $[0.0,\; 0.120]\text{ kg/kg}$ ($0\text{ to }120\text{ g/kg}$) |
 | Concentration Factor | $CF$ | dimensionless ($s / s_{\text{std}}$) | $[0.5,\; 3.43]$ where $s_{\text{std}} = 0.035\text{ kg/kg}$ |
-| Pressure | $P$ | $\text{Pa}$ | $[800,\; 320,000]\text{ Pa}$ |
+| Pressure | $P$ | $\text{Pa}$ | $[700,\; 335,000]\text{ Pa}$ |
 | Mass Flow Rate | $\dot{m}$ | $\text{kg/s}$ | $\ge 0$ |
 | Specific Enthalpy | $h$ | $\text{J/kg}$ | Reference $h_{\text{sw}}(273.15\text{ K}, s) = 0$ |
-| Specific Heat Capacity | $c_p$ | $\text{J/(kg}\cdot\text{K)}$ | $[3,700,\; 4,220]\text{ J/(kg}\cdot\text{K)}$ |
+| Specific Heat Capacity | $c_p$ | $\text{J/(kg}\cdot\text{K)}$ | $[3,550,\; 4,220]\text{ J/(kg}\cdot\text{K)}$ *(min $3599.39$ at $278.15\text{ K}, s=0.120$)* |
 
-**Locked Physical Constants:**
+**Locked Physical & Display-Boundary Constants** (mirrored in `src/tribikos/schemas.py`):
 - $T_{\text{ref}} = 273.15\text{ K}$
 - $s_{\text{std}} = 0.035\text{ kg/kg}$ (Standard reference seawater, $35.0\text{ g/kg}$)
 - $g = 9.80665\text{ m/s}^2$
 - $\sigma_{\text{SB}} = 5.670374419 \times 10^{-8}\text{ W/(m}^2\cdot\text{K}^4\text{)}$
 - $c_{p,v} = 1884.0\text{ J/(kg}\cdot\text{K)}$ (Water vapor isobaric heat capacity for small BPE superheat term)
+- $h_{fg,\text{ref}} = h_{fg,w}(373.15\text{ K}) = 2,256,596.0\text{ J/kg}$ (Standard GOR normalization latent enthalpy)
+- $\rho_{\text{dist,ref}} = 998.2336\text{ kg/m}^3$ (Locked pure-distillate reference density at $20^\circ\text{C}$, used **solely** at the API/UI display boundary to convert base-SI freshwater mass $M_d\;[\text{kg}]$ into liters $V_d = 1000\,M_d / \rho_{\text{dist,ref}}\;[\text{L}]$; for comparison, Sharqawy Eq. (8) gives $\rho_{\text{sw}}(293.15\text{ K}, 0.0) = 998.0154\text{ kg/m}^3$, differing by $0.022\%$).
 
 ---
 
@@ -42,7 +45,7 @@ $$B(T_C) = 1.536 \times 10^{-4}\,T_C^2 + 5.267 \times 10^{-2}\,T_C + 6.56$$
 
 In any MED stage $i$ with boiling brine at temperature $T_{K,i}$ and salinity $s_i$, the equilibrium pure-water saturation temperature corresponding to stage pressure $P_i$ is:
 $$T_{v,i} = T_{K,i} - \text{BPE}(T_{K,i}, s_i)$$
-The evolved steam leaves the liquid interface slightly superheated at $T_{K,i}$ and condenses on the next stage's opaque wall at saturation temperature $T_{v,i}$.
+At the cold high-salinity domain corner ($T_K = 278.15\text{ K}, s = 0.120\text{ kg/kg}$), $\text{BPE} = 1.097903\text{ K} \implies T_v = 277.052097\text{ K}$, which motivates the $[275.15, 410.15]\text{ K}$ saturation-pressure fit domain in §2.5. The evolved steam leaves the liquid interface slightly superheated at $T_{K,i}$ and condenses on the next stage's opaque wall at saturation temperature $T_{v,i}$.
 
 ### 2.2 Seawater Isobaric Specific Heat ($c_{p,\text{sw}}$) — Sharqawy Eq. (9) / Jamieson et al. (1969)
 > **CRITICAL UNIT GUARDRAIL:** Unlike Eq. (36), this correlation requires **Kelvin** $T_K \in [273.15, 453.15]\text{ K}$ and salinity in **grams per kilogram** $S = 1000\,s \in [0, 180]\text{ g/kg}$.
@@ -69,23 +72,40 @@ $$\rho_w(T_C) = 999.9 + 2.034 \times 10^{-2}\,T_C - 6.162 \times 10^{-3}\,T_C^2 
 $$\Delta\rho_s(T_C, s) = s \left( 802.0 - 2.001\,T_C + 1.677 \times 10^{-2}\,T_C^2 - 3.060 \times 10^{-5}\,T_C^3 - 1.613 \times 10^{-5}\,s\,T_C^2 \right)$$
 $$\rho_{\text{sw}}(T_K, s) = \rho_w(T_C) + \Delta\rho_s(T_C, s) \quad [\text{kg/m}^3]$$
 
-### 2.5 Pure-Water Latent Heat ($h_{fg,w}$) & Vapor Enthalpy — Sharqawy Eq. (5) + `iapws` Parity Rule
-Uses $T_C = T_K - 273.15 \in [0, 200]^\circ\text{C}$:
+### 2.5 Pure-Water Latent Heat ($h_{fg,w}$) — Sharqawy Eq. (54) & Locked `iapws` Parity
+Uses $T_C = T_K - 273.15 \in [0, 200]^\circ\text{C}$ (Sharqawy et al. 2010, **Eq. (54)**):
 
 $$h_{fg,w}(T_K) = 2.501 \times 10^6 - 2.369 \times 10^3\,T_C + 2.678 \times 10^{-1}\,T_C^2 - 8.103 \times 10^{-3}\,T_C^3 - 2.079 \times 10^{-5}\,T_C^4 \quad [\text{J/kg}]$$
 
 > **FIRST-LAW VAPORIZATION GUARDRAIL:** Do **NOT** multiply $\dot{m}_{\text{distillate}}$ by Sharqawy Eq. (37) $(1 - s) h_{fg,w}$. Because $\dot{m}_{\text{distillate}}$ measures kilograms of **pure evaporated $\text{H}_2\text{O}$ vapor** (not kilograms of raw seawater), the specific enthalpy of vapor leaving brine at $T_{K,i}$ with saturation temperature $T_{v,i} = T_{K,i} - \text{BPE}_i$ is:
 > $$h_{v}(T_{K,i}, T_{v,i}) = h_{f,w}(T_{v,i}) + h_{fg,w}(T_{v,i}) + c_{p,v}\,\text{BPE}_i \quad [\text{J/kg}]$$
 
-**Saturation Pressure Synchronization (`iapws` ↔ Mojo):**
-- In Milestone 2 `pytest`, assert `h_fg_w(T_K)` agrees with `iapws.IAPWS97(T=T_K, x=1).h - iapws.IAPWS97(T=T_K, x=0).h` within relative tolerance $1.5 \times 10^{-4}$ across $[283.15, 403.15]\text{ K}$.
-- Fit an 8-term Horner/Chebyshev polynomial for $\ln P_{\text{sat},w}(T_K)$ directly against `iapws.IAPWS97` across $[278.15, 408.15]\text{ K}$ (max relative error $< 10^{-6}$) and share those exact `Float64` coefficients between Python and `tribikos_kernels.mojo` so stage vacuum pressure reporting achieves $< 10^{-6}$ cross-language parity without calling Python inside Mojo loops.
+**`iapws.IAPWS97` Unit Adapters & Locked 8-Term $\ln P_{\text{sat},w}(T_v)$ Polynomial:**
+- `iapws` returns specific enthalpy in $\text{kJ/kg}$ and pressure in $\text{MPa}$. All cross-checks MUST apply explicit SI adapters:
+  - $h_{fg,\text{IAPWS}}(T_K) = 1000.0 \cdot \big(\texttt{IAPWS97(T=T\_K, x=1).h} - \texttt{IAPWS97(T=T\_K, x=0).h}\big)\;[\text{J/kg}]$. Across $[283.15, 403.15]\text{ K}$, Eq. (54) agrees within max relative error $5.60 \times 10^{-5} < 1.5 \times 10^{-4}$.
+  - $P_{\text{sat,IAPWS}}(T_v) = 10^6 \cdot \texttt{iapws.iapws97.\_PSat\_T(T\_v)}\;[\text{Pa}]$.
+- **Frozen 8-Term (Degree-7) Chebyshev→Horner $\ln P_{\text{sat},w}(T_v)$ Polynomial on $[275.15, 410.15]\text{ K}$:**
+  With normalized variable $u = \frac{2\,T_v - (275.15 + 410.15)}{410.15 - 275.15} = \frac{2\,T_v - 685.30}{135.0} \in [-1, 1]$:
+  $$P_{\text{sat},w}(T_v) = \exp\!\left(\sum_{k=0}^{7} c_k\,u^k\right) \quad [\text{Pa}]$$
+  The exact `Float64` coefficients below (frozen identically in `src/tribikos/schemas.py` as `LN_PSAT_HORNER_COEFFS` and in `src/mojo/tribikos_kernels.mojo`) achieve a verified **exponentiated pressure** max relative error of **$4.906 \times 10^{-7} < 10^{-6}$** across $20,001$ uniform points on $[275.15, 410.15]\text{ K}$:
+
+| Term | Exact `Float64` Coefficient (`LN_PSAT_HORNER_COEFFS`) |
+| :---: | :--- |
+| $c_0$ | `1.03265330816270158e+01` |
+| $c_1$ | `2.92914769223448390e+00` |
+| $c_2$ | `-6.61506004622161803e-01` |
+| $c_3$ | `1.41430981071319017e-01` |
+| $c_4$ | `-2.75661347071012412e-02` |
+| $c_5$ | `5.49181551968302983e-03` |
+| $c_6$ | `-1.43953289721565603e-03` |
+| $c_7$ | `3.52555317306269044e-04` |
 
 ---
 
 ## 3. Retrograde Mineral Scaling Boundaries ($\text{CaCO}_3$ & $\text{CaSO}_4$)
 
 Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log evaluations).
+*Model Scope Note:* These empirical Standiford–Badger seawater solubility curves represent baseline Level-1 parametric design envelopes rather than site-specific calibrated carbon-slurry nucleation kinetics.
 
 1. **Alkaline Scale Advisory ($\text{CaCO}_3 / \text{Mg(OH)}_2$):**
    Flag an advisory state whenever untreated seawater on metallic surfaces exceeds:
@@ -97,8 +117,11 @@ Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log eva
      $$T_{C,\text{hemi}}(CF) = 122.0 - 38.0\,\ln(CF) - 6.0\,[\ln(CF)]^2 \quad [^{\circ}\text{C}]$$
    - **Equilibrium Gypsum Dihydrate Branch ($\text{CaSO}_4 \cdot 2\text{H}_2\text{O}$ — governs solid opaque metal evaporator walls in Stages $2 \dots N$):**
      $$T_{C,\text{gypsum}}(CF) = 152.0 - 98.0\,\ln(CF) \quad [^{\circ}\text{C}]$$
-   - **Composite Metallic-Wall Critical Limit** (note the two branches naturally intersect at the $\sim 100.0^\circ\text{C}, CF \approx 1.70$ phase transition):
+   - **Composite Metallic-Wall Critical Limit:**
      $$T_{C,\text{crit,CaSO4}}(CF) = \min\Big(T_{C,\text{hemi}}(CF),\; T_{C,\text{gypsum}}(CF)\Big)$$
+     Solving $T_{C,\text{hemi}}(CF) = T_{C,\text{gypsum}}(CF)$ yields $(\ln CF)^2 - 10\ln CF + 5 = 0$, whose exact physical crossover root is:
+     $$CF_{\text{cross}} = \exp(5 - 2\sqrt{5}) = 1.695307338425, \qquad T_{C,\text{cross}} = 100.26932359^\circ\text{C}$$
+     For $CF < CF_{\text{cross}}$, $T_{C,\text{hemi}} < T_{C,\text{gypsum}}$; for $CF > CF_{\text{cross}}$, $T_{C,\text{gypsum}} < T_{C,\text{hemi}}$.
 
 3. **Scaling Margin Metric:**
    - For Stage 1 (Volumetric): $\Delta T_{\text{margin},1} = \big(T_{C,\text{hemi}}(CF_1) + 273.15\big) - T_{K,1}$
@@ -109,89 +132,149 @@ Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log eva
 
 ## 4. Coupled Multi-Physics Sub-Model Equations
 
-### 4.1 Module A — Wave-Pitch Dynamics & Etendue Optical Capture
-- **Radial Fresnel Groove Etendue Limit:** For concentration ratio $C \in [1.0, 15.0]$, the acceptance half-angle in radians is:
+### 4.1 Module A — Solar Geometry, Wave-Pitch Dynamics & Etendue Optical Capture
+- **Conservative 2D Meridional Etendue Limit:** For concentration ratio $C \in [1.0, 15.0]$, the acceptance half-angle in the pitch plane is modeled by the conservative 2D meridional (linear Fresnel groove) bound:
   $$\theta_{\text{accept}}(C) = \arcsin\left(\frac{1}{C}\right)$$
+  *(Note: An ideal 3D rotationally symmetric concentrator obeys $\arcsin(1/\sqrt{C})$; Tribikos locks the stricter 2D pitch-plane bound $\arcsin(1/C)$ so wave-tilt vulnerability is never underestimated.)*
+- **Deterministic Diurnal Solar Trajectory:** Given latitude $\phi_{\text{lat}}\;[\text{rad}]$, day of year $d_{\text{year}} \in [1, 365]$, and local solar time $t \in [0, 86400]\text{ s}$:
+  $$\delta = 0.40927971\,\sin\!\left(\frac{2\pi(284 + d_{\text{year}})}{365}\right), \qquad \omega(t) = \frac{2\pi}{86400}(t - 43200)$$
+  $$\sin\alpha_{\text{sun}}(t) = \sin\phi_{\text{lat}}\sin\delta + \cos\phi_{\text{lat}}\cos\delta\cos\omega(t), \qquad \theta_z(t) = \frac{\pi}{2} - \arcsin\!\big(\operatorname{clamp}(\sin\alpha_{\text{sun}}(t), -1, 1)\big)$$
+  The horizontal aperture projection factor is strictly clamped at the horizon so nighttime/below-horizon rays contribute zero flux:
+  $$\cos\theta_{\text{inc}}(t) = \max\big(0.0,\; \sin\alpha_{\text{sun}}(t)\big)$$
+  Diurnal irradiance profiles scale peak forcing smoothly across daylight hours ($\sin\alpha_{\text{sun}}(t) > 0$):
+  $$\text{DNI}(t) = \text{DNI}_{\text{peak}} \cdot \max(0.0, \sin\alpha_{\text{sun}}(t))^{0.35} \cdot \mathbb{I}[\sin\alpha_{\text{sun}}(t) > 0], \qquad \text{DHI}(t) = \text{DHI}_{\text{peak}} \cdot \cos\theta_{\text{inc}}(t)$$
+- **Optical Tracking Mode (`optical_tracking_mode`):**
+  - `0` (`"diurnal_tracking"`, default active/ballast-trimmed faceted dome): optical axis tracks slow solar zenith $\theta_z(t)$ while the collector aperture projects horizontally via $\cos\theta_{\text{inc}}(t)$, so slow pointing bias is $\theta_{\text{bias}}(t) = 0$ and instantaneous off-axis error is purely wave pitch $\theta_{\text{err}}(t) = \theta_{\text{tilt}}(t)$.
+  - `1` (`"fixed_zenith"`, stationary vertical optical axis): optical axis remains fixed along vertical zenith, so slow pointing bias is $\theta_{\text{bias}}(t) = \theta_z(t)$ and off-axis error is $\theta_{\text{err}}(t) = \theta_z(t) + \theta_{\text{tilt}}(t)$.
 - **Spar Wave-Pitch Transfer Function (Default Analytical ROM):**
   Given Significant Wave Height $H_s$ ($\text{m}$), Peak Period $T_p$ ($\text{s}$), deep-water wavelength $\lambda = \frac{g T_p^2}{2\pi}$, maximum surface wave slope $\theta_{\text{wave}} = \arctan\left(\frac{\pi H_s}{\lambda}\right)$, natural spar pitch period $T_{n,\text{pitch}}$ (default $14.0\text{ s}$), and dimensionless spar damping ratio $\zeta \in [0.05, 0.80]$:
-  $$\text{RAO}_{\text{pitch}}(T_p, \zeta) = \frac{1}{\sqrt{\left[1 - (T_{n,\text{pitch}} / T_p)^2\right]^2 + \left[2\,\zeta\,(T_{n,\text{pitch}} / T_p)\right]^2}}$$
-  Instantaneous pitch excursion $\theta_{\text{tilt}}(t)$ oscillates with amplitude $\Theta_{\max} = \theta_{\text{wave}} \cdot \text{RAO}_{\text{pitch}}$ (or reads directly from `rom_hydrodynamics.json` when loaded).
-- **Beam Angular Capture Efficiency ($\eta_{\text{capture}}$):**
+  $$\text{RAO}_{\text{pitch}}(T_p, \zeta) = \frac{1}{\sqrt{\left[1 - (T_{n,\text{pitch}} / T_p)^2\right]^2 + \left[2\,\zeta\,(T_{n,\text{pitch}} / T_p)\right]^2}}, \qquad \Theta_{\max} = \theta_{\text{wave}} \cdot \text{RAO}_{\text{pitch}}$$
+  *(Or reads directly from `rom_hydrodynamics.json` when loaded.)*
+- **Instantaneous Beam Angular Capture Efficiency ($\eta_{\text{capture}}$):**
   Model finite solar disk + facet dispersion as a Gaussian ray bundle of angular standard deviation $\sigma_{\text{beam}} = 0.020\text{ rad}$ ($1.146^\circ$).
-  - *Analytical closed form (for V&V oracle):*
-    $$\eta_{\text{capture}}(\theta_{\text{tilt}}, C) = \frac{1}{2}\left[\operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) - |\theta_{\text{tilt}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right) + \operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) + |\theta_{\text{tilt}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right)\right]$$
-  - *Mojo SIMD Ray-Bundle Integrator (`integrate_wave_optics_mojo`):* Evaluate $M = 256$ Gauss-Hermite or mid-point weighted rays across 4-wide `SIMD[DType.float64, 4]` AVX2 lanes; assert agreement with the analytical $\operatorname{erf}$ form within $10^{-4}$.
+  - *Analytical closed form (Python V&V oracle):*
+    $$\eta_{\text{capture}}(\theta_{\text{err}}, C) = \frac{1}{2}\left[\operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) - |\theta_{\text{err}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right) + \operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) + |\theta_{\text{err}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right)\right]$$
+  - *Mojo SIMD Clipped Midpoint Ray Quadrature (`integrate_wave_optics_mojo`):* Integrate the unit normal PDF directly over the clipped acceptance window $[z_{\text{lo}}, z_{\text{hi}}] = \big[\max(-8.0,\; (-\theta_{\text{accept}} - |\theta_{\text{err}}|)/\sigma_{\text{beam}}),\; \min(8.0,\; (\theta_{\text{accept}} - |\theta_{\text{err}}|)/\sigma_{\text{beam}})\big]$ using $M = 256$ uniform midpoint rays vectorized across 4-wide `SIMD[DType.float64, 4]` AVX2 lanes (returning `0.0` when $z_{\text{hi}} \le z_{\text{lo}}$):
+    $$\eta_{\text{quad}}(\theta_{\text{err}}, C) = \frac{\Delta z}{\sqrt{2\pi}} \sum_{m=0}^{255} \exp\!\left(-\frac{1}{2} z_m^2\right), \quad \Delta z = \frac{z_{\text{hi}} - z_{\text{lo}}}{256}, \quad z_m = z_{\text{lo}} + (m + 0.5)\Delta z$$
+    *(Verified max absolute error $5.72 \times 10^{-6} \ll 10^{-4}$ across `TV-OPT-2A..2D` without the step-cutoff oscillation of Gauss-Hermite quadrature.)*
+- **Wave-Cycle Homogenization (Eliminating Diurnal Sampling Aliasing):**
+  Because ocean wave periods $T_p \in [4, 16]\text{ s}$ are two orders of magnitude faster than Stage-1 thermal inertia ($\tau_{\text{th}} \sim 10^3\text{ s}$) and would alias if sampled pointwise at $\Delta t = 60\text{ s}$ (e.g., $60\text{ s} / 10\text{ s} = 6$ exact cycles), diurnal runs evaluate the **16-point midpoint wave-phase-averaged capture efficiency** at every diurnal timestamp $t$:
+  $$\bar{\eta}_{\text{capture}}(\Theta_{\max}, \theta_{\text{bias}}, C) = \frac{1}{16}\sum_{k=0}^{15} \eta_{\text{capture}}\!\left(\theta_{\text{bias}} + \Theta_{\max}\sin\!\left(-\frac{\pi}{2} + \frac{(k + 0.5)\pi}{16}\right),\; C\right)$$
+  Meanwhile `integrate_wave_optics_mojo` evaluates instantaneous $\eta_{\text{capture}}(\theta_{\text{err}}, C)$ across arbitrary tilt time series for optical diagnostics and wave-tilt sensitivity plots.
 - **Net Absorbed Thermal Power in Stage 1 ($\dot{Q}_{\text{solar}}$):**
-  $$\dot{Q}_{\text{solar}}(t) = A_{\text{ap}} \cdot \tau_{\text{clean}} \cdot \tau_{\text{spray}} \cdot \alpha_{\text{vol}} \left[ \text{DNI}(t) \cos\theta_{\text{inc}}(t) \, \eta_{\text{capture}}\big(\theta_{\text{tilt}}(t), C\big) + \frac{\text{DHI}(t)}{C} \right]$$
+  $$\dot{Q}_{\text{solar}}(t) = A_{\text{ap}} \cdot \tau_{\text{clean}} \cdot \tau_{\text{spray}} \cdot \alpha_{\text{vol}} \left[ \text{DNI}(t) \cos\theta_{\text{inc}}(t) \, \bar{\eta}_{\text{capture}}\big(\Theta_{\max}(t), \theta_{\text{bias}}(t), C\big) + \frac{\text{DHI}(t)}{C} \right]$$
   *(Defaults: quartz/dome clean transmittance $\tau_{\text{clean}} = 0.92$, volumetric carbon-seeded absorptance $\alpha_{\text{vol}} = 0.96$, spray fouling factor $\tau_{\text{spray}} \in [0.50, 1.00]$.)*
 
 ### 4.2 Module B — Conservative Stage-1 Dynamic Volumetric Boiler ODE
-To avoid non-conservative drift when salinity $s_1(t)$ varies over the day, integrate **extensive conserved state variables** for the Stage-1 control volume of constant liquid holdup mass $M_1$ ($\text{kg}$):
-1. **Salt Mass Balance:**
-   $$M_1 \frac{ds_1}{dt} = \dot{m}_{f}\,s_{\text{sea}} - \dot{m}_{b,1}\,s_1, \quad \text{with } \dot{m}_{b,1} = \max\big(0,\; \dot{m}_f - \dot{m}_{d,1}\big)$$
-2. **Total Enthalpy Balance:**
-   $$\frac{dH_1}{dt} = \dot{Q}_{\text{solar}}(t) - \dot{Q}_{\text{loss},1}(T_{K,1}) + \dot{m}_f\,h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}}) - \dot{m}_{d,1}\,h_v(T_{K,1}, T_{v,1}) - \dot{m}_{b,1}\,h_{\text{sw}}(T_{K,1}, s_1)$$
-   where $\dot{Q}_{\text{loss},1} = (U_{\text{ins}} A_{\text{abs}}) (T_{K,1} - T_{K,\text{amb}})$ and $T_{K,1}$ is recovered at each sub-step from $H_1 = M_1\,h_{\text{sw}}(T_{K,1}, s_1)$ via 2 Newton iterations ($\partial h_{\text{sw}}/\partial T_K \equiv c_{p,\text{sw}}$).
-   *(When $T_{K,1}$ is below the cascade activation threshold $T_{\text{sea}} + \sum \text{BPE} + 0.5\text{ K}$, $\dot{m}_{d,1} = 0$ and solar input goes strictly into sensible warming.)*
+Integrate the **extensive conserved state vector** $\mathbf{y}(t) = \big[M_{\text{salt},1}(t),\; H_1(t)\big]^T$ for the Stage-1 control volume of constant liquid holdup mass $M_1\;[\text{kg}]$, where $M_{\text{salt},1} = M_1 s_1\;[\text{kg}_{\text{salt}}]$ and instantaneous salinity is $s_1 = M_{\text{salt},1} / M_1$:
 
-### 4.3 Module C — $N$-Stage Forward-Feed Opaque MED Cascade & Submerged Condenser
-At each quasi-steady cascade evaluation given Stage-1 state $(T_{K,1}, s_1, \dot{m}_{d,1}, \dot{m}_{b,1})$:
-- For stages $i = 2 \dots N$ (each with opaque wall area $A_{\text{wall}}$ and condensation-mode heat-transfer coefficient $U_{\text{wall}} = 2,200\text{ W/(m}^2\cdot\text{K)}$ for *Filmwise* or $5,200\text{ W/(m}^2\cdot\text{K)}$ for *Hydrophobic Dropwise*):
+1. **Extensive Salt Mass Balance:**
+   $$\frac{dM_{\text{salt},1}}{dt} = \dot{m}_{f}\,s_{\text{sea}} - \dot{m}_{b,1}\,s_1$$
+2. **Extensive Total Enthalpy Balance:**
+   $$\frac{dH_1}{dt} = \dot{Q}_{\text{solar}}(t) - \dot{Q}_{\text{loss},1}(T_{K,1}, C) + \dot{m}_f\,h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}}) - \dot{m}_{d,1}\,h_v(T_{K,1}, T_{v,1}) - \dot{m}_{b,1}\,h_{\text{sw}}(T_{K,1}, s_1)$$
+   where $T_{K,1}$ is recovered at every sub-step from $H_1 = M_1\,h_{\text{sw}}(T_{K,1}, s_1)$ via 2–3 Newton iterations ($\partial h_{\text{sw}}/\partial T_K \equiv c_{p,\text{sw}}$), and $T_{K,\text{feed}} = T_{K,\text{sea}}$ unless a preheater model is enabled.
+3. **Geometry-Coupled Receiver Heat Loss ($\dot{Q}_{\text{loss},1}$):**
+   Higher optical concentration $C$ shrinks the hot quartz receiver aperture area $A_{\text{abs}}(C) = A_{\text{ap}} / C$, creating the true physical trade-off between reduced thermal loss and narrower angular wave-tilt acceptance:
+   $$\dot{Q}_{\text{loss},1}(T_{K,1}, C) = \left(U_{\text{win}}\,\frac{A_{\text{ap}}}{C} + (UA)_{\text{shell}}\right)\max\big(0.0,\; T_{K,1} - T_{K,\text{amb}}\big)$$
+   *(Locked defaults: receiver window loss coefficient $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, insulated boiler shell conductance $(UA)_{\text{shell}} = 0.80\text{ W/K}$, ambient air temperature $T_{K,\text{amb}} = T_{K,\text{sea}}$; both loss terms set to `0.0` in `TV-LIM-3A`.)*
+4. **Proportional Total-Recovery Feed Law:**
+   Given target overall recovery ratio $R_w \in [0.10, 0.65]$ and total cascade vapor generation $\dot{m}_{d,\text{total}} = \sum_{i=1}^{N} \dot{m}_{d,i}$:
+   $$\dot{m}_f = \frac{\dot{m}_{d,\text{total}}}{R_w}, \qquad \dot{m}_{b,1} = \dot{m}_f - \dot{m}_{d,1}, \qquad \dot{m}_{b,i} = \dot{m}_{b,i-1} - \dot{m}_{d,i}\quad (i = 2 \dots N)$$
+   - During dormant or BPE-choked periods ($\dot{m}_{d,\text{total}} = 0$), $\dot{m}_f = 0$ and $\dot{m}_{b,1\dots N} = 0$, conserving Stage-1 holdup $M_1$ with zero artificial clipping loss while solar input warms Stage 1 sensibly.
+   - During active boiling ($\dot{m}_{d,\text{total}} > 0$), $\dot{m}_{b,N} = \dot{m}_f - \dot{m}_{d,\text{total}} = \dot{m}_{d,\text{total}}(1 - R_w)/R_w > 0$, guaranteeing $\dot{m}_{b,i} \ge \dot{m}_{b,N} > 0$ for every stage $i = 1 \dots N$.
+
+### 4.3 Module C — $N$-Stage Forward-Feed Opaque MED Cascade, Feasibility & Whole-System Conservation
+At each quasi-steady cascade evaluation given Stage-1 state $(T_{K,1}, s_1)$:
+- **Activation & Feasibility Contract (No Arbitrary Deadband):**
+  - If $T_{K,1} \le T_{K,\text{sea}} + \text{BPE}(T_{K,1}, s_1)$ (i.e., $T_{v,1} \le T_{K,\text{sea}}$) or no strictly monotonic positive-flux solution ($T_{v,i-1} > T_{K,i}$ for $i = 2 \dots N$, $T_{v,N} > T_{K,\text{sea}}$, $\dot{m}_{d,i} > 0$) exists due to cumulative $\sum \text{BPE}_i$ choking, return $\dot{m}_{d,1\dots N} = 0$, $\dot{m}_f = \dot{m}_{b,1\dots N} = 0$, $\dot{Q}_{\text{hull}} = 0$, and status code **`1` (`DORMANT_OR_BPE_CHOKED`)**.
+  - If any stage salinity exceeds the valid correlation ceiling ($s_i > 0.120\text{ kg/kg}$) or nonlinear root-finding fails to converge on an otherwise feasible thermal span, return status code **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** and propagate a hard numerical fault alert to the caller/UI.
+- **Coupled Inter-Stage Equations ($i = 2 \dots N$):**
+  Each opaque metal wall has area $A_{\text{wall}}$ and condensation-mode heat-transfer coefficient $U_{\text{wall}} = 2,200\text{ W/(m}^2\cdot\text{K)}$ (*Filmwise*) or $5,200\text{ W/(m}^2\cdot\text{K)}$ (*Hydrophobic Dropwise*):
   1. **Condensing Heat Flux from Stage $i-1$ Vapor:**
      $$\dot{Q}_{\text{wall},i} = \dot{m}_{d,i-1} \Big[ h_v(T_{K,i-1}, T_{v,i-1}) - h_{f,w}(T_{v,i-1}) \Big] = U_{\text{wall}}\,A_{\text{wall}}\,\big(T_{v,i-1} - T_{K,i}\big)$$
-     Note the effective driving force penalty: $\Delta T_{\text{eff},i} = (T_{K,i-1} - T_{K,i}) - \text{BPE}_{i-1} > 0$.
-  2. **Stage $i$ Combined Boiling + Brine-Flash Enthalpy & Mass Balance:**
+     Effective driving force: $\Delta T_{\text{eff},i} = (T_{K,i-1} - T_{K,i}) - \text{BPE}_{i-1} > 0$.
+  2. **Stage $i$ Combined Boiling + Brine-Flash Enthalpy & Salt Balance:**
      $$\dot{m}_{b,i-1}\,h_{\text{sw}}(T_{K,i-1}, s_{i-1}) + \dot{Q}_{\text{wall},i} = \dot{m}_{d,i}\,h_v(T_{K,i}, T_{v,i}) + \dot{m}_{b,i}\,h_{\text{sw}}(T_{K,i}, s_i)$$
      $$\dot{m}_{b,i} = \dot{m}_{b,i-1} - \dot{m}_{d,i}, \qquad s_i = s_{i-1} \frac{\dot{m}_{b,i-1}}{\dot{m}_{b,i}}$$
 - **Submerged Opaque Hull Condenser (Final Boundary Condition):**
-  Stage-$N$ vapor condenses at $T_{v,N} = T_{K,N} - \text{BPE}_N$ against submerged seawater-cooled fins of area $A_{\text{hull}}$ and wave-assisted overall conductance $U_{\text{hull}}(H_s, T_p) = U_{\text{hull},0} + k_{\text{wave}} \left(\frac{\pi H_s}{T_p}\right)^{0.8}$:
+  Stage-$N$ vapor condenses at $T_{v,N} = T_{K,N} - \text{BPE}_N$ against submerged seawater-cooled fins of area $A_{\text{hull}}$ and wave-assisted conductance $U_{\text{hull}}(H_s, T_p) = U_{\text{hull},0} + k_{\text{wave}} \left(\frac{\pi H_s}{T_p}\right)^{0.8}$ (defaults $U_{\text{hull},0} = 2,500\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1,200\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$):
   $$\dot{Q}_{\text{hull}} = \dot{m}_{d,N} \Big[ h_v(T_{K,N}, T_{v,N}) - h_{f,w}(T_{v,N}) \Big] = U_{\text{hull}}\,A_{\text{hull}}\,\big(T_{v,N} - T_{K,\text{sea}}\big)$$
-  Solving this coupled system determines the unique stage temperature profile $(T_{K,2} \dots T_{K,N})$ and stage vapor rates $(\dot{m}_{d,1} \dots \dot{m}_{d,N})$ consistent with $T_{K,1}$ and $T_{K,\text{sea}}$.
 - **Gain Output Ratio (GOR):**
-  $$\text{GOR} = \frac{\left(\sum_{i=1}^{N} M_{d,i}\right) \cdot h_{fg,w}(373.15\text{ K})}{\int_{0}^{24\text{h}} \dot{Q}_{\text{solar}}(t)\,dt}$$
-  *(Normalized to standard reference latent enthalpy $2,256,596\text{ J/kg}$ per standard desalination convention so GOR reflects true thermal multiplication independent of top brine temperature.)*
+  $$\text{GOR} = \frac{\left(\sum_{i=1}^{N} M_{d,i}\right) \cdot h_{fg,\text{ref}}}{\max\!\left(\int_{0}^{T} \dot{Q}_{\text{solar}}(t)\,dt,\; 1.0\right)}, \qquad h_{fg,\text{ref}} = 2,256,596.0\text{ J/kg}$$
+- **Exact Whole-System 24-Hour Conservation Residuals ($T = 86400\text{ s}$):**
+  Let $M_f = \int_0^T \dot{m}_f\,dt$, $M_d = \int_0^T \sum_{i=1}^N \dot{m}_{d,i}\,dt$, $M_{b,N} = \int_0^T \dot{m}_{b,N}\,dt$, $\Delta M_{\text{salt},1} = M_{\text{salt},1}(T) - M_{\text{salt},1}(0)$, and $\Delta H_1 = H_1(T) - H_1(0)$. Define:
+  1. **Water Mass Residual ($< 10^{-6}$):**
+     $$\varepsilon_{\text{mass}} = \frac{\big|M_f - (M_d + M_{b,N})\big|}{\max(M_f,\; M_1,\; 1.0)}$$
+  2. **Salt Mass Residual ($< 10^{-6}$):**
+     $$\varepsilon_{\text{salt}} = \frac{\left|\int_0^T \dot{m}_f s_{\text{sea}}\,dt - \int_0^T \dot{m}_{b,N} s_N\,dt - \Delta M_{\text{salt},1}\right|}{\max\!\left(\int_0^T \dot{m}_f s_{\text{sea}}\,dt,\; M_1 s_{\text{sea}},\; 10^{-3}\right)}$$
+  3. **Whole-System First-Law Energy Residual ($< 10^{-5}$):**
+     $$E_{\text{in}} = \int_0^T \Big[\dot{Q}_{\text{solar}} + \dot{m}_f h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}})\Big]\,dt$$
+     $$E_{\text{out}} = \int_0^T \left[\sum_{i=1}^{N}\dot{m}_{d,i} h_{f,w}(T_{v,i}) + \dot{m}_{b,N} h_{\text{sw}}(T_{K,N}, s_N) + \dot{Q}_{\text{loss},1} + \dot{Q}_{\text{hull}}\right]\,dt$$
+     $$\varepsilon_{\text{energy}} = \frac{\big|E_{\text{in}} - E_{\text{out}} - \Delta H_1\big|}{\max\!\left(\int_0^T \dot{Q}_{\text{solar}}\,dt,\; E_{\text{in}},\; 1.0\right)}$$
+  *(Note: Internal condensing fluxes $\dot{Q}_{\text{wall},i}$ cancel identically when summing Stage $1 \dots N$ control volumes, and the positive `max(...)` denominators prevent division by zero on zero-yield or overcast runs.)*
 
 ---
 
 ## 5. Ground-Truth Numerical Test Vectors (Mandatory `pytest` Assertions)
 
-The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` and `tests/test_mojo_parity.py` assert these exact values within the stated tolerances.
+The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (Milestone 2) and `tests/test_mojo_parity.py` (Milestone 2.5) assert these exact values within the stated tolerances.
 
-### 5.1 Vector Suite 1: Seawater Correlations & Scaling Thresholds (`rtol = 1e-5`)
+### 5.1 Vector Suite 1: Seawater Correlations & Dual-Surface Scaling Thresholds (`rtol = 1e-5`)
 
-| Test ID | $T_C$ ($^\circ\text{C}$) | $T_K$ ($\text{K}$) | $s$ ($\text{kg/kg}$) | $CF$ | $\text{BPE}$ ($\text{K}$) | $c_{p,\text{sw}}$ ($\text{J/kg}\cdot\text{K}$) | $\rho_{\text{sw}}$ ($\text{kg/m}^3$) | $h_{fg,w}$ ($\text{J/kg}$) | $T_{C,\text{crit,CaSO4}}$ ($^\circ\text{C}$) | Scaling Margin ($\text{K}$) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TV-SW-1A`** | `25.0` | `298.15` | `0.0350` | `1.00` | `0.309329` | `4000.77` | `1023.56` | `2441808.0` | `122.00` (Hemi) | `+97.00` (`SAFE`) |
-| **`TV-SW-1B`** | `60.0` | `333.15` | `0.0525` | `1.50` | `0.630952` | `3934.25` | `1021.84` | `2357804.0` | `105.61` (Hemi) | `+45.61` (`SAFE`) |
-| **`TV-SW-1C`** | `100.0` | `373.15` | `0.0700` | `2.00` | `1.139230` | `3882.53` | `1010.00` | `2256596.0` | `84.07` (Gypsum) | `-15.93` (`CRITICAL`) |
-| **`TV-SW-1D`** | `110.0` | `383.15` | `0.0490` | `1.40` | `0.800739` | `3988.74` | `987.31` | `2229821.0` | `108.53` (Hemi) | `-1.47` (`CRITICAL`*) |
+| Test ID | Surface Tested | $T_C$ ($^\circ\text{C}$) | $T_K$ ($\text{K}$) | $s$ ($\text{kg/kg}$) | $CF$ | $\text{BPE}$ ($\text{K}$) | $c_{p,\text{sw}}$ ($\text{J/kg}\cdot\text{K}$) | $\rho_{\text{sw}}$ ($\text{kg/m}^3$) | $h_{fg,w}$ ($\text{J/kg}$) | $T_{C,\text{crit}}$ ($^\circ\text{C}$) | Scaling Margin ($\text{K}$) | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TV-SW-1A`** | Volumetric (Stage 1) | `25.0` | `298.15` | `0.0350` | `1.00` | `0.30932948` | `4000.77207415` | `1023.56156187` | `2441807.64453125` | `122.00000000` (Hemi) | `+97.00000000` | `SAFE` |
+| **`TV-SW-1B`** | Metallic Wall (2..N) | `60.0` | `333.15` | `0.0525` | `1.50` | `0.63095248` | `3934.24847348` | `1021.84162875` | `2357804.39360000` | `105.60591417` (Hemi) | `+45.60591417` | `SAFE` |
+| **`TV-SW-1C`** | Metallic Wall (2..N) | `100.0` | `373.15` | `0.0700` | `2.00` | `1.13923040` | `3882.52910420` | `1009.99620963` | `2256596.00000000` | `84.07157631` (Gypsum) | `-15.92842369` | `CRITICAL_GYPSUM_SCALE` |
+| **`TV-SW-1D`** | Volumetric (Stage 1) | `110.0` | `383.15` | `0.0490` | `1.40` | `0.80073946` | `3988.74446541` | `987.31216929` | `2229821.42310000` | `108.53477361` (Hemi) | `-1.46522639` | `CRITICAL_GYPSUM_SCALE` |
+| **`TV-SW-1E`** | Volumetric (Stage 1) | `88.0` | `361.15` | `0.0700` | `2.00` | `1.05919918` | `3873.20520147` | `1018.03088914` | `2287833.10893056` | `92.77768906` (Hemi) | `+4.77768906` | `SAFE` |
+| **`TV-SW-1E`** | Metallic Wall (2..N) | `88.0` | `361.15` | `0.0700` | `2.00` | `1.05919918` | `3873.20520147` | `1018.03088914` | `2287833.10893056` | `84.07157631` (Gypsum) | `-3.92842369` | `CRITICAL_GYPSUM_SCALE` |
 
-*\*Note on `TV-SW-1D`: Confirms the knife-edge volumetric Stage-1 threshold at $CF = 1.40$ where $110.0^\circ\text{C}$ trips the $108.535^\circ\text{C}$ hemihydrate boundary by $-1.465\text{ K}$, while lowering $T_1$ to $105.0^\circ\text{C}$ restores a $+3.535\text{ K}$ `SAFE` margin.*
-*(Phase-crossover invariant check: assert $|T_{C,\text{hemi}}(1.703) - T_{C,\text{gypsum}}(1.703)| < 0.05\text{ K}$ near $100.0^\circ\text{C}$.)*
+**Mandatory Phase-Crossover & Ordering Assertions:**
+- Exact crossover root: $CF_{\text{cross}} = \exp(5 - 2\sqrt{5}) = 1.695307338425$ at $T_{C,\text{cross}} = 100.26932359^\circ\text{C}$. Assert $|T_{C,\text{hemi}}(CF_{\text{cross}}) - T_{C,\text{gypsum}}(CF_{\text{cross}})| < 10^{-10}\text{ K}$.
+- Left of crossover ($CF = 1.60$): assert $T_{C,\text{hemi}}(1.60) = 102.81444162^\circ\text{C} < T_{C,\text{gypsum}}(1.60) = 105.93964433^\circ\text{C}$.
+- Right of crossover ($CF = 1.80$): assert $T_{C,\text{gypsum}}(1.80) = 94.39690684^\circ\text{C} < T_{C,\text{hemi}}(1.80) = 97.59114775^\circ\text{C}$.
+- `TV-SW-1D` knife-edge check: lowering $T_{K,1}$ from $383.15\text{ K}$ ($110.0^\circ\text{C}$) to $378.15\text{ K}$ ($105.0^\circ\text{C}$) at $CF = 1.40$ restores a $+3.53477361\text{ K}$ `SAFE` volumetric margin.
 
-### 5.2 Vector Suite 2: Etendue & Wave-Tilt Optical Capture (`atol = 1e-4`, $\sigma_{\text{beam}} = 0.020\text{ rad}$)
+### 5.2 Vector Suite 2: 2D Meridional Etendue & Clipped Midpoint Ray Capture (`atol = 1e-4`, $\sigma_{\text{beam}} = 0.020\text{ rad}$)
 
-| Test ID | Concentration $C$ | $\theta_{\text{accept}}$ ($\text{rad}$ / $\text{deg}$) | Wave Tilt $\|\theta_{\text{tilt}}\|$ ($\text{rad}$ / $\text{deg}$) | Expected $\eta_{\text{capture}}$ | Physical Regime |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`TV-OPT-2A`** | `3.0` | `0.339837` (`19.471°`) | `0.087266` (`5.000°`) | `1.00000` | Wide-angle 3x dome holds full lock in moderate swell |
-| **`TV-OPT-2B`** | `6.0` | `0.167448` (`9.594°`) | `0.167448` (`9.594°`) | `0.50000` | Exact half-power cliff ($|\theta_{\text{tilt}}| \equiv \theta_{\text{accept}}$) |
-| **`TV-OPT-2C`** | `15.0` | `0.066716` (`3.823°`) | `0.095001` (`5.443°`) | `0.07865` | $1\text{-}\sigma\sqrt{2}$ outside 15x cone ($\frac{1}{2}\operatorname{erfc}(1.0)$) |
-| **`TV-OPT-2D`** | `15.0` | `0.066716` (`3.823°`) | `0.139626` (`8.000°`) | `0.00013` | Severe over-focused focal spill in rough swell |
+| Test ID | Concentration $C$ | $\theta_{\text{accept}}$ ($\text{rad}$ / $\text{deg}$) | Off-Axis $\|\theta_{\text{err}}\|$ ($\text{rad}$ / $\text{deg}$) | Analytical $\eta_{\text{capture}}$ | 256-Ray Clipped Midpoint $\eta_{\text{quad}}$ | Physical Regime |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`TV-OPT-2A`** | `3.0` | `0.33983691` (`19.471°`) | `0.08726646` (`5.000°`) | `1.00000000` | `1.00000000` | Wide-angle 3x dome holds full lock in moderate swell |
+| **`TV-OPT-2B`** | `6.0` | `0.16744808` (`9.594°`) | `0.16744808` (`9.594°`) | `0.50000000` | `0.50000000` | Exact half-power cliff ($|\theta_{\text{err}}| \equiv \theta_{\text{accept}}$) |
+| **`TV-OPT-2C`** | `15.0` | `0.06671615` (`3.823°`) | `0.09500042` (`5.443°`) | `0.07864960` | `0.07864388` | $1\text{-}\sigma\sqrt{2}$ outside 15x cone ($\frac{1}{2}\operatorname{erfc}(1.0)$) |
+| **`TV-OPT-2D`** | `15.0` | `0.06671615` (`3.823°`) | `0.13962634` (`8.000°`) | `0.00013343` | `0.00013341` | Severe over-focused focal spill in rough swell |
 
-### 5.3 Vector Suite 3: Thermodynamic Conservation & Ceiling Bounds
+### 5.3 Vector Suite 3: Thermodynamic Conservation, BPE Choking & Diurnal Parity
 
 1. **`TV-LIM-3A` (Single-Stage Latent Ceiling):**
-   - Inputs: $N = 1$, steady absorbed thermal power $\dot{Q}_{\text{net}} = 1000.0\text{ W}$ ($A_{\text{ap}} = 1.0\text{ m}^2$, losses disabled $\dot{Q}_{\text{loss},1} = 0$), feed at $T_{\text{feed}} = 298.15\text{ K}$ ($25.0^\circ\text{C}$), $s_{\text{feed}} = 0.035\text{ kg/kg}$, Recovery Ratio $R_w = \dot{m}_{d,1}/\dot{m}_f = 0.50$ ($s_1 = 0.070\text{ kg/kg}$).
+   - Inputs: $N = 1$, steady absorbed thermal power $\dot{Q}_{\text{net}} = 1000.0\text{ W}$ ($A_{\text{ap}} = 1.0\text{ m}^2$, losses disabled: $U_{\text{win}} = 0.0, (UA)_{\text{shell}} = 0.0$), feed at $T_{\text{feed}} = 298.15\text{ K}$ ($25.0^\circ\text{C}$), $s_{\text{feed}} = 0.035\text{ kg/kg}$, Recovery Ratio $R_w = \dot{m}_{d,1}/\dot{m}_f = 0.50$ ($s_1 = 0.070\text{ kg/kg}$).
    - Hard upper bound (regeneratively preheated $100^\circ\text{C}$ latent limit): $\dot{m}_{d,1} < \frac{1000.0}{2,256,596} \times 3600 = \mathbf{1.59532\text{ kg/hr/m}^2}$.
-   - Exact unpreheated steady balance at $T_{K,1} = 373.15\text{ K}$ ($100.0^\circ\text{C}$, $T_{v,1} = 372.0108\text{ K}$): assert $\dot{m}_{d,1} \in [1.255,\; 1.270]\text{ kg/hr/m}^2$ and control-volume residual $|\dot{Q}_{\text{net}} + \dot{m}_f h_{\text{sw}}(T_{\text{feed}}, s_f) - \dot{m}_{d,1} h_v - \dot{m}_{b,1} h_{\text{sw}}(T_{K,1}, s_1)| / \dot{Q}_{\text{net}} < 10^{-10}$.
+   - Exact unpreheated steady balance at $T_{K,1} = 373.15\text{ K}$ ($100.0^\circ\text{C}$, $T_{v,1} = 372.01076960\text{ K}$): $\dot{m}_{d,1} = \mathbf{1.25824941\text{ kg/hr/m}^2} \in [1.255,\; 1.270]\text{ kg/hr/m}^2$ and control-volume residual $|\dot{Q}_{\text{net}} + \dot{m}_f h_{\text{sw}}(T_{\text{feed}}, s_f) - \dot{m}_{d,1} h_v - \dot{m}_{b,1} h_{\text{sw}}(T_{K,1}, s_1)| / \dot{Q}_{\text{net}} < 10^{-10}$.
 
-2. **`TV-LIM-3B` (BPE Cascade Choking Invariant):**
-   - Inputs: $T_{K,\text{sea}} = 293.15\text{ K}$ ($20.0^\circ\text{C}$), $s_{\text{feed}} = 0.035\text{ kg/kg}$, low Stage-1 temperature $T_{K,1} = 297.15\text{ K}$ ($24.0^\circ\text{C}$, total span $\Delta T_{\text{total}} = 4.0\text{ K}$).
-   - Compare $N = 3$ stages ($\sum \text{BPE}_i \approx 1.05\text{ K} < 4.0\text{ K} \implies$ positive distillate flow $\dot{m}_d > 0$) against $N = 12$ stages ($\sum_{i=1}^{12} \text{BPE}_i > 3.8\text{ K} \implies$ effective per-stage $\Delta T_{\text{eff},i}$ collapses near zero and cascade yield drops sharply below $N = 3$).
+2. **`TV-LIM-3B` (BPE Cascade Choking & Sub-Threshold Shutdown Fixture):**
+   - Frozen Cascade Geometry & State: $T_{K,\text{sea}} = 293.15\text{ K}$ ($20.0^\circ\text{C}$), $T_{K,1} = 297.15\text{ K}$ ($24.0^\circ\text{C}$, $\Delta T_{\text{total}} = 4.0\text{ K}$), Stage-1 brine $s_1 = 0.035\text{ kg/kg}$, $R_w = 0.50$, $A_{\text{wall}} = 1.0\text{ m}^2$, $U_{\text{wall}} = 5200.0\text{ W/(m}^2\cdot\text{K)}$, $A_{\text{hull}} = 2.0\text{ m}^2$, $U_{\text{hull}} = 3000.0\text{ W/(m}^2\cdot\text{K)}$.
+   - Assert exact coupled solutions (`rtol = 1e-4`):
+     - **$N = 3$ (Active):** `status = 0`, $\sum_{i=1}^3 \text{BPE}_i = 1.230283\text{ K} < 4.0\text{ K}$, $\dot{m}_{d,\text{total}} = 0.00615733\text{ kg/s}$ (`22.166392 kg/hr`), monotonic $T_K = [297.150000,\; 295.886520,\; 294.530527]\text{ K}$, terminal $s_3 = 0.058438\text{ kg/kg}$.
+     - **$N = 9$ (Near-Choke Collapse):** `status = 0`, $\sum_{i=1}^9 \text{BPE}_i = 3.854983\text{ K} < 4.0\text{ K}$, $\dot{m}_{d,\text{total}} = 0.00031264\text{ kg/s}$ (`1.125495 kg/hr`, $>94\%$ yield collapse vs $N=3$).
+     - **$N = 12$ (Thermodynamically Choked):** cumulative $\sum_{i=1}^{12} \text{BPE}_i > 4.0\text{ K}$ ($\approx 5.17\text{ K}$ along the concentrating brine path), so no monotonic positive-flux solution exists; assert $\dot{m}_{d,\text{total}} = 0.0\text{ kg/s}$ and `status = 1` (`DORMANT_OR_BPE_CHOKED`).
+   - **Sub-Threshold Shutdown Check:** At $T_{K,1} = 293.35\text{ K}$ ($20.2^\circ\text{C}$), $s_1 = 0.035\text{ kg/kg}$, $T_{K,\text{sea}} = 293.15\text{ K}$: $\text{BPE}(293.35, 0.035) = 0.29777645\text{ K} \implies T_{v,1} = 293.05222355\text{ K} < T_{K,\text{sea}}$. Assert $\dot{m}_{d,1\dots N} = 0.0\text{ kg/s}$ and `status = 1` (`DORMANT_OR_BPE_CHOKED`) for all $N \in [1, 12]$.
 
-3. **`TV-PAR-3C` (24-Hr Dynamic Diurnal Conservation & Mojo AVX2 Parity):**
-   - Across all four UI presets (*San Diego Clear Summer*, *Coastal Marine Layer*, *Rough Swell $H_s = 3\text{ m}$*, *Over-Focused Tilt Miss*):
-     - Integrated 24-hour water mass residual $< 10^{-6}$ relative.
-     - Integrated 24-hour salt mass residual $< 10^{-6}$ relative.
-     - Integrated 24-hour First-Law thermal energy residual $< 10^{-5}$ relative.
-     - Relative discrepancy between Python (`scipy.integrate.solve_ivp`, `RK45`, `rtol=1e-7, atol=1e-9`) and Mojo (`solve_diurnal_med_mojo` in `tribikos_kernels.so`) $< 10^{-5}$ on Daily Liters, GOR, and Peak $T_{K,1}$.
+3. **`TV-PAR-3C` (24-Hr Dynamic Diurnal Conservation, Step Convergence & Mojo AVX2 Parity):**
+   - **Frozen Diurnal Grid & Initial Conditions:** $t \in [0, 86400]\text{ s}$, $\Delta t = 60.0\text{ s}$ ($K = 1441$ samples); $T_{K,1}(0) = T_{K,\text{sea}}$, $s_1(0) = s_{\text{sea}} = 0.035\text{ kg/kg}$, $M_{\text{salt},1}(0) = M_1 s_{\text{sea}}$, $H_1(0) = M_1 h_{\text{sw}}(T_{K,\text{sea}}, s_{\text{sea}})$.
+   - **Shared Buoy Geometry Defaults (unless overridden by preset):** $A_{\text{ap}} = 2.0\text{ m}^2$, $A_{\text{wall}} = 0.60\text{ m}^2$, $A_{\text{hull}} = 2.5\text{ m}^2$, $M_1 = 45.0\text{ kg}$, $R_w = 0.45$, $\tau_{\text{clean}} = 0.92$, $\alpha_{\text{vol}} = 0.96$, $\sigma_{\text{beam}} = 0.020\text{ rad}$, $T_{n,\text{pitch}} = 14.0\text{ s}$, $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, $(UA)_{\text{shell}} = 0.80\text{ W/K}$, $U_{\text{hull},0} = 2500.0\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1200.0\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$, `optical_tracking_mode = 0` (`diurnal_tracking`), latitude $\phi_{\text{lat}} = 32.7157^\circ$ ($0.570997\text{ rad}$), $d_{\text{year}} = 172$ (summer solstice).
+   - **Frozen 4-Preset Parameter Table:**
+
+| Preset Name | $\text{DNI}_{\text{peak}}$ ($\text{W/m}^2$) | $\text{DHI}_{\text{peak}}$ ($\text{W/m}^2$) | $C$ | $N$ | $U_{\text{wall}}$ ($\text{W/m}^2\text{K}$) | $H_s$ ($\text{m}$) | $T_p$ ($\text{s}$) | $\zeta$ | $\tau_{\text{spray}}$ | $T_{K,\text{sea}}$ ($\text{K}$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *San Diego Clear Summer* | `950.0` | `110.0` | `5.0` | `6` | `5200.0` (Dropwise) | `0.8` | `10.0` | `0.35` | `0.95` | `293.15` |
+| *Coastal Marine Layer* | `180.0` | `380.0` | `3.0` | `4` | `2200.0` (Filmwise) | `1.2` | `9.0` | `0.35` | `0.85` | `290.15` |
+| *Rough Swell ($H_s = 3\text{ m}$)* | `850.0` | `140.0` | `5.0` | `6` | `5200.0` (Dropwise) | `3.0` | `11.0` | `0.25` | `0.80` | `291.15` |
+| *Over-Focused Tilt Miss* | `950.0` | `110.0` | `14.0` | `8` | `5200.0` (Dropwise) | `2.5` | `12.0` | `0.15` | `0.90` | `293.15` |
+
+   - **Mandatory Assertions Across All Four Presets:**
+     - Integrated 24-hour water mass residual $\varepsilon_{\text{mass}} < 10^{-6}$.
+     - Integrated 24-hour salt mass residual $\varepsilon_{\text{salt}} < 10^{-6}$.
+     - Integrated 24-hour whole-system First-Law thermal energy residual $\varepsilon_{\text{energy}} < 10^{-5}$.
+     - **Step-Halving Convergence:** Integrating with $\Delta t = 60.0\text{ s}$ ($K = 1441$) vs $\Delta t = 30.0\text{ s}$ ($K = 2881$) agrees within relative tolerance $10^{-4}$ on total freshwater mass $M_{d,\text{total}}\;[\text{kg}]$.
+     - **Python ↔ Mojo AVX2 Parity (Milestone 2.5):** Relative discrepancy between Python (`scipy.integrate.solve_ivp`, `RK45`, `rtol=1e-7, atol=1e-9`) and Mojo (`solve_diurnal_med_mojo` in `tribikos_kernels.so`) $< 10^{-5}$ on pure-SI `M_distillate_total_kg`, `GOR`, and `T_K_1_peak`.

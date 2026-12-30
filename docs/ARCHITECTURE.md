@@ -1,14 +1,14 @@
 # Tribikos System Architecture & Mojo 1.3+ FFI Contract
 
-This document is the in-repo architectural blueprint for **Tribikos** (*Solar-Concentrating MED Buoy Simulation & Parametric Workbench*, authored by **Varun Pramanik**, Apache-2.0). It locks the repository layout, Kaby Lake hardware guardrails, SI-unit physics module boundaries against [PHYSICS_SPEC.md](../PHYSICS_SPEC.md), and the empirically verified **Mojo 1.3.0** bulk zero-copy NumPy FFI contract.
+This document is the in-repo architectural blueprint for **Tribikos** (*Solar-Concentrating MED Buoy Simulation & Parametric Workbench*, authored by **Varun Pramanik**, Apache-2.0). It locks the repository layout, Kaby Lake hardware guardrails, SI-unit physics module boundaries against [PHYSICS_SPEC.md](../PHYSICS_SPEC.md), the empirically verified **Mojo 1.3.0** pure-SI zero-copy NumPy FFI contract (`FFI_ABI_VERSION = 1`), the milestone V&V and subagent audit schedule, and the 4-zone Interactive Parametric Workbench UI specification.
 
 ---
 
-## 1. Repository Layout & Milestone Ownership
+## 1. Repository Layout, Milestone Ownership & Subagent Audit Protocol
 
 ```text
 Tribikos/
-├── BRIEF.md                      # Mission, orchestration protocol, workbench spec
+├── BRIEF.md                      # Mission, orchestration protocol, project overview
 ├── PHYSICS_SPEC.md               # Ground-truth SI equations & numerical test vectors
 ├── LICENSE / NOTICE / README.md  # Apache-2.0 licensing, attribution, closing footnote
 ├── Makefile                      # Serialized Kaby Lake build/lint/test orchestration
@@ -19,15 +19,15 @@ Tribikos/
 │   ├── tribikos/
 │   │   ├── __init__.py           # Package version, authorship, PHYSICAL_CORES_DEFAULT=2
 │   │   ├── cli.py                # `tribikos` CLI entry point (strictly no `trib` alias)
-│   │   ├── schemas.py            # Base-SI physical constants & Pydantic v2 contracts (M1–M3)
+│   │   ├── schemas.py            # Base-SI constants, Psat Horner coeffs & FFI ABI indices
 │   │   ├── physics/              # Python/SciPy/IAPWS-IF97 reference oracle (M2)
 │   │   └── api/                  # FastAPI telemetry, presets & sweep routes (M3)
 │   └── mojo/
 │       └── tribikos_kernels.mojo # Mojo 1.3+ AVX2 SIMD shared-lib kernels (M2.5)
 ├── tests/
-│   ├── test_scaffold.py          # M1 toolchain, naming & metadata checks
-│   ├── test_physics_vv.py        # M2 conservation, scaling & vector V&V suite (planned)
-│   └── test_mojo_parity.py       # M2.5 Python ↔ Mojo <= 1e-5 parity & speedup (planned)
+│   ├── test_scaffold.py          # M1 toolchain, naming, license, ABI & Psat checks
+│   ├── test_physics_vv.py        # M2 conservation, scaling & vector V&V suite
+│   └── test_mojo_parity.py       # M2.5 Python ↔ Mojo <= 1e-5 parity & thread determinism
 ├── web/                          # React 18 + TS + Vite + Tailwind + Plotly workbench (M3)
 └── notebooks/                    # Google Colab Capytaine ROM & validation notebook (M4)
 ```
@@ -36,6 +36,17 @@ Tribikos/
 - Python distribution, import package, and `[project.scripts]` CLI command are strictly named **`tribikos`**.
 - Compiled native extension is **`src/tribikos/tribikos_kernels.so`** (exporting `PyInit_tribikos_kernels`).
 - No shortened `trib` CLI alias is ever registered.
+
+### Milestone V&V Schedule & Multi-Agent File-Ownership Protocol
+- **V&V Test Delivery Schedule:**
+  - **Milestone 1 (`milestone/m1-architecture`):** `tests/test_scaffold.py` (toolchain, `LICENSE`/`NOTICE` copyright, `tribikos`-only script check, `FFI_ABI_VERSION` index contiguity, `LN_PSAT_HORNER_COEFFS` vs `iapws` `< 1e-6` pressure accuracy).
+  - **Milestone 2 (`milestone/m2-python-oracle`):** `tests/test_physics_vv.py` (Sharqawy `TV-SW-1A..1E`, crossover & ordering, `TV-OPT-2A..2D`, `TV-LIM-3A`, `TV-LIM-3B`, and `TV-PAR-3C` 24-hr conservation + step-halving convergence).
+  - **Milestone 2.5 (`milestone/m2.5-mojo-simd`):** `tests/test_mojo_parity.py` (Python ↔ Mojo `rtol < 1e-5`, `num_workers=1` vs `num_workers=2` determinism on odd/prime `3 × 5` and full `12 × 15` grids, invalid-buffer guardrails, and AVX2 wall-clock speedup).
+- **Subagent File-Ownership & Serialization Rule:** Never assign overlapping write paths to concurrent subagents. Helium lint/format/typecheck runs are strictly read-only (`ruff check`, `mypy`) or scheduled sequentially *after* Neon completes and hands off file ownership.
+- **Mandatory Fresh-Context Critic Scope per Milestone:**
+  - **M1, M2, M2.5:** Independent *Physics & Mojo FFI Critic* auditing `git diff main...HEAD`, conservation bounds, unit consistency, and FFI buffer lifetimes.
+  - **M3:** Independent *Workbench UX & Resilience Critic* auditing React state responsiveness, NaN/divergence resilience, SI→display unit labels, and FastAPI concurrency limits.
+  - **M4:** Both *Physics & Mojo FFI Critic* (Colab Capytaine ROM schema & physics fidelity) and *Workbench UX & Resilience Critic* (end-to-end documentation & workbench validation).
 
 ---
 
@@ -50,49 +61,51 @@ Confirmed on the development host (2017 Intel MacBook Pro running Kubuntu Linux)
 | SIMD Lane Width (`Float64`) | `simd_width_of[DType.float64]() == 4` | Vectorize inner loops over `SIMD[DType.float64, 4]` (`ymm` registers only; `0` `zmm`) |
 | RAM / Swap | `7.6 GiB` RAM (~`2.2 GiB` available) + `15 GiB` swap | `.NOTPARALLEL:` in `Makefile`; serialize `uv sync`, `mojo build`, `pytest`, and Vite builds |
 | Frontend Build Heap | Node.js v24 | `NODE_OPTIONS="--max-old-space-size=2048"` exported by `Makefile` |
+| API Compute Concurrency | FastAPI local server | Process-wide `threading.Semaphore(1)` around multi-threaded Mojo sweeps (max `2` active threads host-wide) |
 
 ---
 
 ## 3. Physics-to-Module Mapping (`PHYSICS_SPEC.md`)
 
-All public solver interfaces, state vectors, and Python ↔ Mojo FFI buffers operate strictly in **base SI units** (`K`, `Pa`, `kg`, `J`, `kg/s`, `kg_salt/kg_sw`). Conversions to `°C` or `g/kg` occur exclusively inside empirical correlation internals or the React display layer.
+All public solver interfaces, state vectors, and Python ↔ Mojo FFI buffers operate strictly in **base SI units** (`K`, `Pa`, `kg`, `J`, `kg/s`, `kg_salt/kg_sw`). Conversions to `°C`, `g/kg`, or display liters (`L`, `L/(m^2·day)` via `RHO_DISTILLATE_REF_KG_M3 = 998.2336 kg/m^3`) occur exclusively inside empirical correlation internals or at the API/UI display boundary.
 
 | Sub-Model (`PHYSICS_SPEC.md`) | Python Oracle (`src/tribikos/physics/`, M2) | Mojo Kernel (`src/mojo/tribikos_kernels.mojo`, M2.5) | Verification Gate (`pytest`) |
 | :--- | :--- | :--- | :--- |
-| §2 Seawater Properties (Sharqawy 2010: $\text{BPE}$, $c_{p,\text{sw}}$, exact integral $h_{\text{sw}}$, $\rho_{\text{sw}}$, $h_{fg,w}$) | `seawater.py` (`iapws` cross-check + 8-term Horner/Chebyshev $\ln P_{\text{sat},w}(T_K)$ fit) | Inline `@inline(.always)` `Float64` / `SIMD[.float64, 4]` functions sharing exact $\ln P_{\text{sat},w}$ coefficients | `TV-SW-1A`–`1D` (`rtol=1e-5`); `iapws` $h_{fg,w}$ within `1.5e-4`; $P_{\text{sat}}$ within `1e-6` |
-| §3 Retrograde Scaling ($\text{CaCO}_3$ @ $80^\circ\text{C}$, Standiford–Badger $\text{CaSO}_4$ hemihydrate & gypsum) | `scaling.py` | Inline scalar margin evaluator per stage | `TV-SW-1A`–`1D`, phase crossover at $CF \approx 1.703$ within `0.05 K` |
-| §4.1 Module A — Solar Geometry, Wave-Pitch RAO & Non-Imaging Optics | `optics.py` (analytical `erf` oracle + drop-in `rom_hydrodynamics.json` loader) | `integrate_wave_optics_mojo` ($M = 256$ weighted ray bundle across 4-wide AVX2 lanes) | `TV-OPT-2A`–`2D` (`atol=1e-4` against analytical `erf`) |
-| §4.2 Module B — Stage-1 Volumetric Boiler Conservative ODE ($s_1, H_1$) | `boiler.py` (`scipy.integrate.solve_ivp`, `RK45`, `rtol=1e-7, atol=1e-9`, 2-step Newton $H_1 \to T_{K,1}$) | Native RK4/RK45 diurnal loop inside `solve_diurnal_med_mojo` | `TV-LIM-3A`, 24-hr mass/salt residual `< 1e-6`, First-Law energy `< 1e-5` |
-| §4.3 Module C — $N$-Stage Opaque MED Cascade & Submerged Hull Condenser | `cascade.py` (filmwise $2200$ / dropwise $5200\text{ W/(m}^2\cdot\text{K)}$ + wave-assisted hull condenser) | Register-resident cascade solver inside `solve_diurnal_med_mojo` & `sweep_tradespace_2d_mojo` | `TV-LIM-3B` (BPE choking at $N=12$ vs $N=3$), `TV-PAR-3C` (Python ↔ Mojo `< 1e-5`) |
+| §2 Seawater Properties (Sharqawy 2010: $\text{BPE}$, $c_{p,\text{sw}}$, exact integral $h_{\text{sw}}$, $\rho_{\text{sw}}$, Eq. 54 $h_{fg,w}$) | `seawater.py` (`iapws` SI-adapted cross-checks + shared 8-term `LN_PSAT_HORNER_COEFFS` on `[275.15, 410.15] K`) | Inline `@inline(.always)` `Float64` / `SIMD[.float64, 4]` functions sharing exact `LN_PSAT_HORNER_COEFFS` | `TV-SW-1A`–`1E` (`rtol=1e-5`); `iapws` $h_{fg,w}$ `< 1.5e-4`; $P_{\text{sat}}$ `< 1e-6` |
+| §3 Retrograde Scaling ($\text{CaCO}_3$ @ $80^\circ\text{C}$, Standiford–Badger $\text{CaSO}_4$ hemihydrate & gypsum) | `scaling.py` (dual-surface Stage-1 volumetric vs metallic stages 2..N) | Inline scalar margin evaluator per stage | `TV-SW-1A`–`1E`, exact crossover $CF_{\text{cross}} = \exp(5-2\sqrt{5})$ (`< 1e-10 K`) & ordering |
+| §4.1 Module A — Solar Geometry, Wave-Pitch RAO & 2D Meridional Etendue Optics | `optics.py` (analytical `erf`, 16-pt wave-phase homogenization, `diurnal_tracking` / `fixed_zenith`, drop-in `rom_hydrodynamics.json`) | `integrate_wave_optics_mojo` ($M = 256$ clipped midpoint quadrature on `[z_lo, z_hi]` across 4-wide AVX2 lanes) | `TV-OPT-2A`–`2D` (`atol=1e-4`; verified `5.72e-6`) |
+| §4.2 Module B — Conservative Extensive Boiler ODE (`[M_salt_1, H_1]`) | `boiler.py` (`scipy.integrate.solve_ivp`, `RK45`, `rtol=1e-7, atol=1e-9`, $A_{\text{abs}}=A_{\text{ap}}/C$ window loss, total-recovery feed law) | Native RK4/RK45 diurnal loop inside `solve_diurnal_med_mojo` | `TV-LIM-3A`, 24-hr mass/salt `< 1e-6`, First-Law energy `< 1e-5`, $\Delta t$ halving `< 1e-4` |
+| §4.3 Module C — $N$-Stage Opaque MED Cascade & Submerged Hull Condenser | `cascade.py` (filmwise `2200` / dropwise `5200 W/(m^2·K)`, wave-assisted hull condenser, explicit status codes `0 / 1 / -1`) | Register-resident cascade solver inside `solve_diurnal_med_mojo` & `sweep_tradespace_2d_mojo` | `TV-LIM-3B` ($N=3, 9, 12$ + sub-threshold shutdown), `TV-PAR-3C` (`< 1e-5`) |
 
 ---
 
-## 4. Empirically Verified Mojo 1.3.0 Toolchain & Zero-Copy FFI Contract
+## 4. Empirically Verified Mojo 1.3.0 Toolchain & Pure-SI Zero-Copy FFI Contract
 
 Verified locally against **`Mojo 1.3.0 (421b1046)`**, **`Python 3.14.4`**, and **`NumPy 2.6.0`** via a compiled shared-library smoke test (`--emit shared-lib --target-cpu skylake`) and `objdump -d` disassembly audit:
 
-### 4.1 Verified Mojo 1.3.0 Language & Stdlib Rules
-- **Functions & Closures:** Unified `def` only (`fn` is a hard parse error). New variables require `var`. Immutable borrows default to `imm` (`read` is removed). Local closures use capture lists without `unified` or `@parameter`, e.g. `def body[width: Int](i: Int) {imm x_ptr, imm y_ptr}:`.
+### 4.1 Verified Mojo 1.3.0 Language, Compiler & Parallelism Findings
+- **Functions & Closures:** Unified `def` only (`fn` is removed / hard parse error). New variables require `var`. Immutable borrows default to `imm` (`read` is removed). Closures use capture lists without `unified` or `@parameter`, e.g. `def body[width: Int](i: Int) {imm x_ptr, imm y_ptr}:`.
 - **Structs & Traits:** `@fieldwise_init` with `TrivialRegisterPassable`, `RegisterPassable`, `Copyable`, `Movable`.
-- **Stdlib Imports:** All imports use the `std.` prefix:
-  - `from std.algorithm import vectorize`
-  - `from std.math import erf, exp, log, sin, cos, sqrt, asin, atan`
-  - `from std.sys import num_physical_cores, simd_width_of`
-  - `from std.os import abort`
-  - `from std.ffi import external_call`
-  - `from std.python import Python, PythonObject`
-  - `from std.python.bindings import PythonModuleBuilder`
-  - `from std.python.numpy import from_numpy_array`
-- **Pointer Model:** `UnsafePointer` is removed from `std.memory`. Use prelude `Pointer` / `MutPointer` / `ImmPointer` and `Span[Float64, origin]` (with `.unsafe_ptr()`, `.unsafe_load[width=4](off)`, `.unsafe_store[width=4](off, v)`).
-- **Compiler Target Flag:** `mojo build --target-cpu native` fails on Mojo 1.3.0 (`unknown target CPU 'native'`). Both `--target-cpu skylake` and omitting `--target-cpu` (defaults to host CPU) compile cleanly and emit **256-bit AVX2 `ymm` instructions with 0 `zmm` (AVX-512) instructions**. `Makefile` pins `--target-cpu skylake` for deterministic Kaby Lake codegen.
-- **Multi-Core Parallelism Finding:** In Mojo 1.0–1.3, `parallelize` moved out of standalone `mojo`'s `std.algorithm` into the separate `max` accelerator package (`max.algorithm`). To keep the Kaby Lake environment lightweight without pulling in `max`, Milestone 2.5 combines `std.algorithm.vectorize[4]` (AVX2) with a minimal 2-worker POSIX `pthread_create` / `pthread_join` dispatcher via `std.ffi.external_call` capped at `PHYSICAL_CORES = 2` over disjoint row ranges of the flattened 2D sweep buffer.
+- **Stdlib Imports (`std.` prefix mandatory):** `std.algorithm.vectorize`, `std.math.{erf, exp, log, sin, cos, sqrt, asin, atan}`, `std.sys.{num_physical_cores, simd_width_of}`, `std.os.abort`, `std.ffi.external_call`, `std.python.{Python, PythonObject}`, `std.python.bindings.PythonModuleBuilder`, `std.python.numpy.from_numpy_array`.
+- **Pointer Model:** `UnsafePointer` is removed from `std.memory`. Use prelude `Pointer` / `MutPointer` / `ImmPointer` and `Span[Float64, origin]` (`.unsafe_ptr()`, `.unsafe_load[width=4](off)`, `.unsafe_store[width=4](off, v)`).
+- **Compiler Target Flag:** `mojo build --target-cpu native` fails on Mojo 1.3.0 (`unknown target CPU 'native'`). Both `--target-cpu skylake` and omitting `--target-cpu` (host default) compile cleanly and emit **256-bit AVX2 `ymm` instructions with `0` `zmm` (AVX-512) instructions**. `Makefile` pins `--target-cpu skylake` for deterministic Kaby Lake codegen.
+- **Architectural Exception — 2-Worker POSIX `pthread` Dispatcher & FastAPI Concurrency Budget:**
+  - In Mojo 1.0–1.3, `parallelize` moved out of standalone `mojo`'s `std.algorithm` into the separate `max` accelerator package (`max.algorithm`).
+  - Rather than adding the multi-gigabyte `max` GPU/AI package to a `7.6 GiB` CPU-only Kaby Lake laptop, Milestone 2.5 pairs `std.algorithm.vectorize[4]` (AVX2) with a compact 2-worker POSIX `pthread_create` / `pthread_join` dispatcher via `std.ffi.external_call`, capped at `PHYSICAL_CORES = 2`, operating on disjoint contiguous grid cell ranges of `out_grid_f64`.
+  - **Mandatory M2.5 Concurrency Verification:** `tests/test_mojo_parity.py` MUST assert bit-consistent / `atol=1e-12` numerical equality between `num_workers=1` and `num_workers=2` on odd/prime grids (e.g., `3 × 5`) and the full `12 × 15` tradespace grid, verifying zero data races or tail-cell corruption.
+  - **FastAPI Server Concurrency Cap (M3):** The FastAPI sweep endpoint wraps `sweep_tradespace_2d_mojo` in a process-wide `threading.Semaphore(1)` so concurrent browser slider bursts queue cleanly and never oversubscribe more than `2` active physical-core worker threads on Kaby Lake.
 
-### 4.2 Extension Module Export & Zero-Copy NumPy Borrowing Idiom
-- `PyInit_tribikos_kernels` is the sole `@export` symbol and must declare `abi(.c)` without `raises` (catch exceptions and `abort(...)`).
-- `PythonModuleBuilder.def_function[fn]("name")` supports **at most 6 `PythonObject` arguments**. All bulk kernel entry points therefore pack scalar simulation parameters into a compact 1-D C-contiguous `float64` vector (`params_f64`) rather than passing dozens of individual scalars.
-- `from_numpy_array[DType.float64](arr)` returns an origin-tracked zero-copy `Span[Float64, origin]` directly referencing the NumPy backing memory (`arr.ctypes.data` unchanged) and **automatically validates** `dtype == float64`, C-contiguity, and `ndim == 1`.
-  - For mutable output buffers passed into `def_function` (`imm PythonObject`), bind a local mutable alias (`var out_mut = out_arr`) before calling `from_numpy_array[DType.float64](out_mut)` and keep `_ = out_mut` alive past raw pointer operations.
-  - For 2D sweep grids, Python passes zero-copy `.ravel()` 1-D C-contiguous views and reshapes the mutated arrays back to `(n_stages, n_conc)`.
+### 4.2 Extension Module Export & Mandatory Buffer Preconditions
+- `PyInit_tribikos_kernels` is the sole `@export` symbol (`abi(.c)`, no `raises`; catch errors and `abort(...)`).
+- `PythonModuleBuilder.def_function[fn]("name")` enforces a **maximum arity of 6 `PythonObject` arguments**.
+- `from_numpy_array[DType.float64](arr)` returns an origin-tracked zero-copy `Span[Float64, origin]` (`arr.ctypes.data` unchanged) and validates `float64` dtype, C-contiguity, and `ndim == 1`.
+  - For mutable output arrays passed to `def_function` (`imm PythonObject`), bind `var out_mut = out_arr` locally before calling `from_numpy_array[DType.float64](out_mut)` and pin `_ = in_arr; _ = out_mut` past raw pointer access and after all `pthread_join` calls complete.
+- **Mandatory Caller & Kernel Buffer Preconditions (Validated on Entry):**
+  1. **Dtype & Endianness:** Native little-endian IEEE-754 `np.dtype('<f8')` (`float64`), C-contiguous, `ndim == 1`.
+  2. **Writability & Non-Aliasing:** Output buffers MUST be writable (`out.flags.writeable == True`) and have disjoint backing memory from every input buffer (`out_ptr != in_ptr`, non-overlapping spans).
+  3. **Exact Length Guards:** Forcing arrays MUST share equal length `K >= 2`; `len(params_f64) == 20`; `len(out_telemetry_f64) == 8 * K + 12`; `len(forcing_f64) == 4 * K`; `len(out_grid_f64) == 5 * len(stages_f64) * len(conc_f64)`.
+  4. **Stage Integer Validation:** Every `N_stages` entry (in `params_f64[2]` and `stages_f64[:]`) MUST satisfy `|N - round(N)| < 1e-9` and `1 <= round(N) <= 12`, raising a Python `ValueError` otherwise.
+  5. **Lifetime Pinning:** All owning `PythonObject` NumPy handles stay alive in Mojo stack scope until `pthread_join` completes on every worker thread.
 
 ```mojo
 from std.os import abort
@@ -112,26 +125,86 @@ def PyInit_tribikos_kernels() abi(.c) -> PythonObject:
         abort(String("failed to initialize tribikos_kernels: ", e))
 ```
 
-### 4.3 Bulk Zero-Copy Kernel FFI Signatures (Milestone 2.5 Contract)
+### 4.3 Pure-SI Bulk FFI Signatures & Zero-Ellipsis Index Tables (`FFI_ABI_VERSION = 1`)
 
-All array arguments below are **1-D C-contiguous `np.ndarray` (`dtype=np.float64`)** pre-allocated by Python so the Mojo kernel performs zero heap allocations across the FFI boundary and executes entire diurnal integrations or tradespace sweeps in a single call.
+All index constants below are frozen in `src/tribikos/schemas.py` (`IntEnum`s) and mirrored verbatim in `src/mojo/tribikos_kernels.mojo`. **No non-SI units (`L`, `L/m^2/day`, `°C`, `g/kg`) cross the FFI boundary.**
 
-1. **`solve_diurnal_med_mojo(params_f64, time_s, dni_w_m2, dhi_w_m2, tilt_rad, out_telemetry_f64) -> PythonObject`** *(6 args)*
-   - `params_f64`: packed 1-D SI parameter vector (`[A_ap, C, N_stages, U_wall, A_wall, U_hull, A_hull, T_sea_K, s_sea, R_w, M_1, U_ins_A_abs, tau_clean, tau_spray, alpha_vol, sigma_beam_rad, ...]`).
-   - `time_s`, `dni_w_m2`, `dhi_w_m2`, `tilt_rad`: length-$K$ diurnal forcing arrays in base SI (`s`, `W/m^2`, `W/m^2`, `rad`).
-   - `out_telemetry_f64`: pre-allocated flattened output buffer storing per-step state/flux telemetry (`T_1_K`, `s_1`, `m_dot_d_total`, `Q_solar`, `Q_hull`, `min_scaling_margin_K`, ...) plus summary KPIs (Daily Liters, GOR, Peak $T_{K,1}$, integrated mass/salt/energy conservation residuals).
-   - Returns: Python `int` status code (`0` = converged; non-zero encodes physical/numerical warning flags).
+#### A. Packed Parameter Vector `params_f64` (`ParamIdx`, Length `20`)
+
+| Index | `ParamIdx` Name | SI Unit | Valid Domain / Notes |
+| :---: | :--- | :--- | :--- |
+| `0` | `APERTURE_AREA_M2` | $\text{m}^2$ | $[0.25, 25.0]$ |
+| `1` | `CONCENTRATION_RATIO` | dimensionless | $[1.0, 15.0]$ |
+| `2` | `N_STAGES` | integer-valued `float64` | $N \in \{1..12\}$, $|N - \operatorname{round}(N)| < 10^{-9}$ |
+| `3` | `U_WALL_W_M2_K` | $\text{W/(m}^2\cdot\text{K)}$ | $[500.0, 10000.0]$ (`2200` filmwise / `5200` dropwise) |
+| `4` | `A_WALL_M2` | $\text{m}^2$ | $[0.05, 20.0]$ per stage |
+| `5` | `U_HULL_W_M2_K` | $\text{W/(m}^2\cdot\text{K)}$ | $[500.0, 12000.0]$ (wave-assisted effective $U_{\text{hull}}$) |
+| `6` | `A_HULL_M2` | $\text{m}^2$ | $[0.10, 40.0]$ |
+| `7` | `T_SEA_K` | $\text{K}$ | $[278.15, 313.15]$ |
+| `8` | `S_SEA_KG_KG` | $\text{kg}_{\text{salt}}/\text{kg}_{\text{sw}}$ | $[0.0, 0.060]$ (default `0.035`) |
+| `9` | `T_AMB_K` | $\text{K}$ | $[273.15, 323.15]$ |
+| `10` | `RECOVERY_RATIO` | dimensionless | $[0.10, 0.65]$ |
+| `11` | `HOLDUP_MASS_1_KG` | $\text{kg}$ | $[1.0, 500.0]$ |
+| `12` | `U_WIN_W_M2_K` | $\text{W/(m}^2\cdot\text{K)}$ | $[0.0, 50.0]$ (default `6.0`; `0.0` in `TV-LIM-3A`) |
+| `13` | `UA_SHELL_W_K` | $\text{W/K}$ | $[0.0, 50.0]$ (default `0.80`; `0.0` in `TV-LIM-3A`) |
+| `14` | `TAU_CLEAN` | dimensionless | $(0.0, 1.0]$ (default `0.92`) |
+| `15` | `TAU_SPRAY` | dimensionless | $[0.50, 1.0]$ |
+| `16` | `ALPHA_VOL` | dimensionless | $(0.0, 1.0]$ (default `0.96`) |
+| `17` | `SIGMA_BEAM_RAD` | $\text{rad}$ | $(0.0, 0.25]$ (default `0.020`) |
+| `18` | `THETA_MAX_RAD` | $\text{rad}$ | $[0.0, 0.785]$ (wave-pitch amplitude $\Theta_{\max}$) |
+| `19` | `OPTICAL_TRACKING_MODE` | integer-valued `float64` | `0` = `DIURNAL_TRACKING`, `1` = `FIXED_ZENITH` |
+
+#### B. Kernel Entry Points (Each $\le 6$ `PythonObject` Arguments)
+
+1. **`solve_diurnal_med_mojo(params_f64, time_s, dni_w_m2, dhi_w_m2, solar_zenith_rad, out_telemetry_f64) -> PythonObject`** *(6 args)*
+   - Forcing inputs (`length K >= 2`, base SI): `time_s` (`s`), `dni_w_m2` (`W/m^2`), `dhi_w_m2` (`W/m^2`), `solar_zenith_rad` (`rad`, used for both $\cos\theta_{\text{inc}} = \max(0, \cos\theta_z)$ and `fixed_zenith` pointing bias $\theta_{\text{bias}}$; wave-cycle homogenization uses `params_f64[18] = THETA_MAX_RAD`).
+   - Output `out_telemetry_f64` (flat length `8 * K + 12`):
+     - `out_telemetry_f64[ch * K : (ch + 1) * K]` for `ch` in `TelemetryChannelIdx` (`0..7`):
+       - `0: T_K_1` (`K`), `1: S_1_KG_KG` (`kg/kg`), `2: M_DOT_DISTILLATE_TOTAL_KG_S` (`kg/s`), `3: Q_SOLAR_W` (`W`), `4: Q_LOSS_1_W` (`W`), `5: Q_HULL_W` (`W`), `6: MIN_SCALING_MARGIN_K` (`K`), `7: STEP_STATUS_CODE` (`-1 / 0 / 1`).
+     - `out_telemetry_f64[8 * K + s]` for `s` in `SummaryIdx` (`0..11`):
+       - `0: M_DISTILLATE_TOTAL_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: S_MAX_KG_KG` (`kg/kg`), `4: MIN_SCALING_MARGIN_K` (`K`), `5: Q_SOLAR_TOTAL_J` (`J`), `6: Q_HULL_TOTAL_J` (`J`), `7: RESIDUAL_WATER_MASS`, `8: RESIDUAL_SALT_MASS`, `9: RESIDUAL_ENERGY`, `10: SOLVER_STATUS_CODE`, `11: FFI_ABI_VERSION_ECHO` (`1.0`).
+   - Returns Python `int` matching `SolverStatusCode` (`0` = `OK`, `1` = `DORMANT_OR_BPE_CHOKED`, `-1` = `INFEASIBLE_OR_NONCONVERGED`).
 
 2. **`sweep_tradespace_2d_mojo(params_f64, stages_f64, conc_f64, forcing_f64, out_grid_f64, num_workers) -> PythonObject`** *(6 args)*
-   - Evaluates an `len(stages_f64) × len(conc_f64)` operating-point grid (180–400 full 24-hr diurnal simulations) in a single call.
-   - `forcing_f64`: concatenated 1-D C-contiguous forcing buffer (`[time_s | dni_w_m2 | dhi_w_m2 | tilt_rad]`, length $4K$).
-   - `out_grid_f64`: flattened output buffer (`n_metrics × n_stages × n_conc`) populated in-place with Daily Yield (`L/m^2/day`), GOR, Peak $T_{K,1}$, and Minimum Scaling Margin (`K`).
-   - `num_workers`: Python `int` worker cap (default `2`, clamped to `[1, num_physical_cores()]`).
-   - Returns: Python `int` count of evaluated operating points.
+   - Evaluates all `n_stages * n_conc` operating points (180–400 full diurnal runs) in one FFI call across `clamp(num_workers, 1, num_physical_cores())` POSIX worker threads.
+   - `forcing_f64`: flat concatenated forcing buffer `[time_s | dni_w_m2 | dhi_w_m2 | solar_zenith_rad]` of length `4 * K`.
+   - `out_grid_f64`: flat buffer of length `5 * n_stages * n_conc`, reshaped by Python after return to `(5, n_stages, n_conc)` along `SweepPlaneIdx`:
+     - `0: M_DISTILLATE_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: MIN_SCALING_MARGIN_K` (`K`), `4: CELL_STATUS_CODE` (`-1 / 0 / 1`).
+   - Returns Python `int` count of evaluated grid cells (`n_stages * n_conc`).
 
-3. **`integrate_wave_optics_mojo(tilt_rad, conc_ratio, sigma_beam_rad, out_eta_f64) -> PythonObject`** *(4 args)*
-   - `tilt_rad`: length-$K$ instantaneous spar pitch array (`rad`).
+3. **`integrate_wave_optics_mojo(off_axis_rad, conc_ratio, sigma_beam_rad, out_eta_f64) -> PythonObject`** *(4 args)*
+   - `off_axis_rad`: length-$K$ instantaneous off-axis error array $|\theta_{\text{err}}|$ (`rad`).
    - `conc_ratio`: Python `float` concentration ratio $C \in [1.0, 15.0]$.
-   - `sigma_beam_rad`: Python `float` Gaussian ray-bundle dispersion $\sigma_{\text{beam}}$ (`rad`, default `0.020`).
-   - `out_eta_f64`: length-$K$ output buffer populated in-place via $M = 256$ weighted rays vectorized across `SIMD[DType.float64, 4]` AVX2 lanes.
-   - Returns: Python `int` length $K$.
+   - `sigma_beam_rad`: Python `float` Gaussian dispersion $\sigma_{\text{beam}}$ (`rad`, default `0.020`).
+   - `out_eta_f64`: length-$K$ output buffer populated in-place via $M = 256$ clipped uniform midpoint rays vectorized over `SIMD[DType.float64, 4]`.
+   - Returns Python `int` length $K$.
+
+---
+
+## 5. Interactive Parametric Workbench 4-Zone UI Contract (Milestone 3)
+
+The browser-based workbench (`web/`, React 18 + TypeScript + Vite + Tailwind CSS + Plotly.js) renders a dark-mode, single-viewport engineering instrument titled **Tribikos** organized into four responsive zones:
+
+1. **Zone 1 — Top Header & Telemetry Bar:**
+   - **Tribikos** wordmark and Apache-2.0 attribution badge.
+   - **Live Engine Switcher (`Mojo AVX2 (.so)` | `Python SciPy`)** showing measured backend `solve_time_ms` and speedup factor on the active Kaby Lake host.
+   - **Scenario Preset Pills:** *San Diego Clear Summer*, *Coastal Marine Layer*, *Rough Swell ($H_s = 3\text{ m}$)*, and *Over-Focused Tilt Miss* (loading the exact frozen parameters from `PHYSICS_SPEC.md` §5.3).
+   - **Primary KPI Strip:** Daily Freshwater Yield (`L/day` and `L/m²/day`, converted once from SI `kg` via `RHO_DISTILLATE_REF_KG_M3 = 998.2336 kg/m³`), **Gain Output Ratio (GOR)**, Specific Thermal Energy ($\text{kWh}_{\text{th}}/\text{m}^3$), Peak $T_1$ (`°C`), and live **Scaling Status Badge** (`SAFE` / `WARNING` / `CRITICAL_GYPSUM_SCALE`) plus `DORMANT_OR_BPE_CHOKED` / `INFEASIBLE` fault banners.
+
+2. **Zone 2 — Left Control Rail (Bounded Engineering Inputs):**
+   - Grouped sliders and toggles with physical units, hard domain bounds matching `ParamIdx`, and concise hover explanations:
+     - **Optics & Geometry:** Aperture Area $A_{\text{ap}}$ ($\text{m}^2$), Concentration Ratio $C$ (`1x–15x`), Optical Tracking Mode (*Diurnal Tracking* vs *Fixed Zenith*), Spray Fouling Factor $\tau_{\text{spray}}$.
+     - **MED Cascade:** Stage Count $N$ (`1–12`), Wall Condensation Regime (*Hydrophobic Dropwise* vs *Filmwise*), Recovery Ratio $R_w$.
+     - **Metocean & Hydrodynamics:** Significant Wave Height $H_s$ ($\text{m}$), Peak Period $T_p$ ($\text{s}$), Spar Pitch Damping $\zeta$, Ambient Sea Temperature $T_{\text{sea}}$ (`°C`), plus optional drop-in `rom_hydrodynamics.json` indicator.
+
+3. **Zone 3 — Center Interactive SVG Spar-Buoy Cross-Section:**
+   - Live vector cross-section of the offshore spar-buoy synchronized directly to simulation telemetry:
+     - Animated ocean swell surface and spar angular pitch oscillation $\pm\Theta_{\max}$ with visual focal-cone ray overlay illustrating beam lock vs. angular spill outside $\theta_{\text{accept}}(C)$.
+     - Carbon-seeded volumetric Stage-1 quartz window & boiler chamber with temperature-mapped thermal glow and hemihydrate scaling indicator.
+     - Dynamic $N$-stage opaque MED cascade stack (`1–12` visible stages) showing per-stage temperature, vapor condensation direction, and gypsum wall-margin color cues.
+     - Submerged finned opaque hull condenser rejecting Stage-$N$ latent heat $\dot{Q}_{\text{hull}}$ into ambient seawater.
+
+4. **Zone 4 — Right Plotly Analytics Rail (Tabbed / Stacked Instruments):**
+   - **2D Tradespace Contour Heatmap (`N × C`):** Powered by single-call `sweep_tradespace_2d_mojo`, displaying Daily Yield (`L/m²/day`) or GOR contours overlaid with the `CRITICAL_GYPSUM_SCALE` hatch boundary and a live crosshair pinned to the active `(N, C)` design point (clicking a cell updates sliders directly).
+   - **Stage-by-Stage Temperature & BPE Waterfall:** Plots $T_{K,i}$, $T_{v,i}$, cumulative $\sum \text{BPE}_i$ loss bars, and stage scaling margins across stages $1 \dots N$ down to $T_{K,\text{sea}}$ to expose BPE choking visually.
+   - **24-Hour Diurnal Telemetry Curves:** Synchronized time series of $\dot{Q}_{\text{solar}}(t)$, $\dot{Q}_{\text{hull}}(t)$, Stage-1 temperature $T_1(t)$, and freshwater production rate $\dot{m}_d(t)$, plus a collapsible First-Law conservation residual readout ($\varepsilon_{\text{mass}}, \varepsilon_{\text{salt}}, \varepsilon_{\text{energy}}$).

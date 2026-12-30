@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import importlib
+import math
 import tomllib
 from pathlib import Path
 
+import numpy as np
+from iapws.iapws97 import _PSat_T
+
 import tribikos
 from tribikos.cli import main as cli_main
+from tribikos.schemas import (
+    FFI_ABI_VERSION,
+    LN_PSAT_HORNER_COEFFS,
+    PARAM_VECTOR_LEN,
+    PSAT_T_MAX_K,
+    PSAT_T_MIN_K,
+    SUMMARY_VECTOR_LEN,
+    SWEEP_PLANE_COUNT,
+    TELEMETRY_CHANNEL_COUNT,
+    OpticalTrackingMode,
+    ParamIdx,
+    SolverStatusCode,
+    SummaryIdx,
+    SweepPlaneIdx,
+    TelemetryChannelIdx,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +60,62 @@ def test_readme_closing_footnote_verbatim() -> None:
     """Verify README.md ends verbatim with the required Mary the Jewess footnote."""
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8").rstrip("\r\n")
     assert readme_text.endswith("*In honor of Mary the Jewess*")
+
+
+def test_license_and_notice_copyright_attribution() -> None:
+    """Ensure LICENSE and NOTICE carry Varun Pramanik's 2026 copyright without placeholders."""
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    notice_text = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+
+    assert "Copyright 2026 Varun Pramanik" in license_text
+    assert "Copyright 2026 Varun Pramanik" in notice_text
+    assert "[yyyy]" not in license_text
+    assert "[name of copyright owner]" not in license_text
+
+
+def test_ffi_abi_schema_indices_contiguous() -> None:
+    """Verify zero-ellipsis FFI ABI version and contiguous index layouts."""
+    assert FFI_ABI_VERSION == 1
+    assert PARAM_VECTOR_LEN == 20
+    assert TELEMETRY_CHANNEL_COUNT == 8
+    assert SUMMARY_VECTOR_LEN == 12
+    assert SWEEP_PLANE_COUNT == 5
+
+    assert [int(i) for i in ParamIdx] == list(range(PARAM_VECTOR_LEN))
+    assert [int(i) for i in TelemetryChannelIdx] == list(range(TELEMETRY_CHANNEL_COUNT))
+    assert [int(i) for i in SummaryIdx] == list(range(SUMMARY_VECTOR_LEN))
+    assert [int(i) for i in SweepPlaneIdx] == list(range(SWEEP_PLANE_COUNT))
+
+    assert int(OpticalTrackingMode.DIURNAL_TRACKING) == 0
+    assert int(OpticalTrackingMode.FIXED_ZENITH) == 1
+    assert int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED) == -1
+    assert int(SolverStatusCode.OK) == 0
+    assert int(SolverStatusCode.DORMANT_OR_BPE_CHOKED) == 1
+
+
+def test_ln_psat_horner_coeffs_against_iapws() -> None:
+    """Verify 8-term Horner ln(P_sat) matches IAPWS97 (< 1e-6) on [275.15, 410.15] K."""
+    assert len(LN_PSAT_HORNER_COEFFS) == 8
+    assert PSAT_T_MIN_K == 275.15
+    assert PSAT_T_MAX_K == 410.15
+
+    t_grid = np.linspace(PSAT_T_MIN_K, PSAT_T_MAX_K, 2001)
+    max_rel_err = 0.0
+    t_sum = PSAT_T_MIN_K + PSAT_T_MAX_K
+    t_span = PSAT_T_MAX_K - PSAT_T_MIN_K
+
+    for t_v in t_grid:
+        u = (2.0 * float(t_v) - t_sum) / t_span
+        ln_p = 0.0
+        for coeff in reversed(LN_PSAT_HORNER_COEFFS):
+            ln_p = ln_p * u + coeff
+        p_approx_pa = math.exp(ln_p)
+        p_exact_pa = 1.0e6 * float(_PSat_T(float(t_v)))
+        rel_err = abs(p_approx_pa - p_exact_pa) / p_exact_pa
+        if rel_err > max_rel_err:
+            max_rel_err = rel_err
+
+    assert max_rel_err < 1.0e-6
 
 
 def test_cli_status_stub() -> None:
