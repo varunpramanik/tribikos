@@ -118,6 +118,18 @@ def test_ln_psat_horner_coeffs_against_iapws() -> None:
     assert max_rel_err < 1.0e-6
 
 
+def test_agents_and_todos_governance_docs_present() -> None:
+    """Verify root AGENTS.md and TODOS.md governance/tracking docs exist with key sections."""
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    todos_text = (REPO_ROOT / "TODOS.md").read_text(encoding="utf-8")
+
+    assert "FFI_ABI_VERSION = 1" in agents_text
+    assert "--target-cpu skylake" in agents_text
+    assert "NEVER register a `trib` CLI alias" in agents_text
+    assert "TD-01" in todos_text
+    assert "DD-01" in todos_text
+
+
 def test_cli_status_stub() -> None:
     """Verify CLI status sub-option runs cleanly without error."""
     assert cli_main(["--status"]) == 0

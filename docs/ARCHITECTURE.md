@@ -8,8 +8,10 @@ This document is the in-repo architectural blueprint for **Tribikos** (*Solar-Co
 
 ```text
 Tribikos/
+├── AGENTS.md                     # Agent/subagent operational guide & verified toolchain rules
 ├── BRIEF.md                      # Mission, orchestration protocol, project overview
 ├── PHYSICS_SPEC.md               # Ground-truth SI equations & numerical test vectors
+├── TODOS.md                      # Living milestone backlog, tech debt & deferred decisions
 ├── LICENSE / NOTICE / README.md  # Apache-2.0 licensing, attribution, closing footnote
 ├── Makefile                      # Serialized Kaby Lake build/lint/test orchestration
 ├── pyproject.toml / uv.lock      # uv-managed Python 3.11+ & Mojo 1.3+ package config
