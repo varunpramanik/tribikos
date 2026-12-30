@@ -7,7 +7,7 @@ This operational playbook governs every AI agent and subagent working in **Tribi
 ## 1. Document Authority Chain
 
 When specifications appear to conflict, follow this strict precedence order:
-1. **`PHYSICS_SPEC.md`** — Authoritative base-SI equations, Sharqawy correlations, scaling boundaries, 8-term Chebyshev `ln(P_sat)` coefficients, and exact 8-decimal V&V test vectors (`TV-SW-1A..1E`, `TV-OPT-2A..2D`, `TV-LIM-3A/3B`, `TV-PAR-3C`).
+1. **`PHYSICS_SPEC.md`** — Authoritative base-SI equations, Sharqawy correlations, scaling boundaries, 8-term Chebyshev `ln(P_sat)` coefficients, and exact 8-decimal V&V test vectors (`TV-SW-1A..1E`, `TV-OPT-2A..2E`, `TV-LIM-3A/3B/3D`, `TV-PAR-3C`).
 2. **`docs/ARCHITECTURE.md` & `src/tribikos/schemas.py`** — Frozen `FFI_ABI_VERSION = 1` zero-copy index tables (`ParamIdx`, `TelemetryChannelIdx`, `SummaryIdx`, `StageProfileFieldIdx`, `SweepPlaneIdx`), concurrency rules, and the 4-zone Interactive Workbench UI contract.
 3. **`BRIEF.md`** — Product vision, multi-agent orchestration hierarchy, licensing/attribution rules, and milestone PR lifecycle.
 4. **`TODOS.md`** — Living tracker for completed/pending milestone work, tracked tech debt (`TD-XX`), and deferred physics/engineering decisions (`DD-XX`).

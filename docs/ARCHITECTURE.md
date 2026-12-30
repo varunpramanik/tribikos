@@ -43,7 +43,7 @@ Tribikos/
 ### Milestone V&V Schedule & Multi-Agent File-Ownership Protocol
 - **V&V Test Delivery Schedule:**
   - **Milestone 1 (`milestone/m1-architecture`):** `tests/test_scaffold.py` (toolchain, `LICENSE`/`NOTICE` copyright, `tribikos`-only script check, `FFI_ABI_VERSION` index contiguity, `LN_PSAT_HORNER_COEFFS` vs `iapws` `< 1e-6` pressure accuracy).
-  - **Milestone 2 (`milestone/m2-python-oracle`):** `tests/test_physics_vv.py` (Sharqawy `TV-SW-1A..1E`, crossover & ordering, `TV-OPT-2A..2D`, `TV-LIM-3A`, `TV-LIM-3B`, and `TV-PAR-3C` 24-hr conservation + step-halving convergence).
+  - **Milestone 2 (`milestone/m2-python-oracle`):** `tests/test_physics_vv.py` (Sharqawy `TV-SW-1A..1E`, crossover & ordering, `TV-OPT-2A..2E`, `TV-LIM-3A`, `TV-LIM-3B`, `TV-LIM-3D`, and `TV-PAR-3C` 24-hr conservation + step-halving convergence).
   - **Milestone 2.5 (`milestone/m2.5-mojo-simd`):** `tests/test_mojo_parity.py` (Python ↔ Mojo `rtol < 1e-5`, `num_workers=1` vs `num_workers=2` determinism on odd/prime `3 × 5` and full `12 × 15` grids, invalid-buffer guardrails, and AVX2 wall-clock speedup).
 - **Subagent File-Ownership & Serialization Rule:** Never assign overlapping write paths to concurrent subagents. Helium lint/format/typecheck runs are strictly read-only (`ruff check`, `mypy`) or scheduled sequentially *after* Neon completes and hands off file ownership.
 - **Mandatory Fresh-Context Critic Scope per Milestone:**

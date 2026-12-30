@@ -20,7 +20,7 @@
 - [x] Add root `AGENTS.md` and `TODOS.md` governance & tracking docs on `milestone/m1-architecture` (`5987ea2`)
 - [x] Restore `BRIEF.md` lines 162–177 and align FFI ABI v1 per-stage/exergy telemetry (`8*K + 86`), `PHYSICS_SPEC.md` §4.4, 3-tab Right Telemetry Deck, and M4 Colab notebook contract (`ed97775`)
 - [x] Resolve Astra re-review items: scope Second-Law diagnostics (`TV-LIM-3D`), upgrade wave-phase homogenization to `N_phi = 256` (`TV-OPT-2E`, `sigma_beam in [0.005, 0.25]`), lock piecewise-linear forcing interpolation + `mode = 0` vs `mode = 1` San Diego contrast, reconcile `BRIEF.md` §§6.B.2/7/9, and add M2–M3 hardening guards + exact FFI enum index pin tests
-- [ ] **Gate:** Receive Varun's Milestone 1 sign-off, mark PR #1 ready, squash-merge into `main`, and sync trunk
+- [x] **Gate:** Receive Varun's Milestone 1 sign-off, mark PR #1 ready, squash-merge into `main`, and sync trunk (merged via PR #1 @ `815354d`)
 
 ### Milestone 2 — Pure-Python Multi-Physics Reference Oracle (`milestone/m2-python-oracle`)
 - [ ] Populate Pydantic v2 bounded SI request/response models & `params_f64` pack/unpack helpers in `src/tribikos/schemas.py`
@@ -34,7 +34,7 @@
 - [ ] **M2 regression — fast boiler response** (PR #1 review at `d1c0de1`). Start one effect with 1 kg of brine, boiler/feed/sea at 293.15 K, initial and feed salt fraction 0.035, recovery 0.45, absorbed power 1,000 W, zero receiver losses and hull UA 2,500 W/K. At 10 s, compare against a refined solution (≈293.847256 K). A single 10 s RK4 step gives ≈291.352412 K, below the sea despite heating. Treat 10 s as a ceiling. Verify convergence by refining internal steps independently of the forcing grid. Use shorter steps or adaptive error control instead of clipping the state.
 - [ ] **M2 optics — test both tracking outcomes.** Rename mode 0 “Idealized diurnal tracking” in `PHYSICS_SPEC.md` §5.3 and preset labels. It removes slow pointing error but still pitches. Retain the San Diego result favoring tracking. Repeat *Over-Focused Tilt Miss* with only Hs = 7.5 m, Tp = 14 s and damping ratio 0.05 changed. Check whether fixed zenith wins (≈6.59 vs ≈6.06 kg/day tracked). Treat this as a model stress test. Use `TV-OPT-2E-1` and `TV-OPT-2E-2` to isolate the effect of pointing bias over one cycle.
 - [ ] **M2 wave averaging.** Check C = 14.3455, pitch amplitude 0.785 rad, bias 0, beam σ = 0.005 rad against a high-resolution or independent integral (≈0.05665385 capture). The 256-phase result differs by ≈1.17 × 10⁻⁵, within the existing 10⁻⁴ absolute tolerance. Label reported maxima as sample-specific and the σ floor as a modeling choice. Solar disk radius and Gaussian standard deviation are different quantities.
-- [ ] Clear `TD-06` while updating the M2 specifications and tests.
+- [x] Clear `TD-06` while updating the M2 specifications and tests.
 - [ ] Run fresh-context **Physics & Mojo FFI Critic** audit, post V&V table + Artifact, and squash-merge PR #2
 
 ### Milestone 2.5 — Mojo 1.3.0 AVX2 SIMD Shared-Library Kernels (`milestone/m2.5-mojo-simd`)
@@ -75,7 +75,7 @@
 | **`TD-03`** | Compiler Portability | `mojo 1.3.0` rejects `--target-cpu native` (`unknown target CPU 'native'`); `Makefile` defaults to `MOJO_TARGET_CPU ?= skylake` for Kaby Lake AVX2 safety. | Users on non-x86 (e.g., Apple Silicon `arm64`) must override `MOJO_TARGET_CPU` or omit `--target-cpu` (host default); consider auto-detecting `uname -m` in M2.5 `Makefile`. |
 | **`TD-04`** | Local Git Credential Config | Workstation `.git/config` uses an absolute repo-local path to the Antigravity GitHub plugin launcher (`gh auth git-credential`) plus `core.askPass = /bin/false` to prevent `ksshaskpass` hangs. | Strictly repo-local (never committed, never `--global`); harmless to external contributors cloning the repo. |
 | **`TD-05`** | ~~Spec Truncation in `BRIEF.md`~~ *(RESOLVED)* | ~~`BRIEF.md` §8 previously ended mid-bullet at line 162.~~ | **RESOLVED (M1):** Varun restored `BRIEF.md` lines 162–177 verbatim; `docs/ARCHITECTURE.md` §5, `PHYSICS_SPEC.md` §4.4, `schemas.py` (`8*K + 86`), and M3/M4 checklists are fully aligned. |
-| **`TD-06`** | Specification consistency (M2) | `BRIEF.md` §4 still mentions `native` and `parallelize`. §7.2 mixes power and stored energy. Test inventories in `AGENTS.md` §1 and `docs/ARCHITECTURE.md` §1 omit newer cases. | Align §4 with `make build-mojo` (`skylake`, capped pthread workers). Pair power with dH₁/dt or integrated energy with ΔH₁. Include `TV-OPT-2E` and `TV-LIM-3D` in both inventories. |
+| **`TD-06`** | ~~Specification consistency (M2)~~ *(RESOLVED)* | ~~`BRIEF.md` §4 still mentions `native` and `parallelize`. §7.2 mixes power and stored energy. Test inventories in `AGENTS.md` §1 and `docs/ARCHITECTURE.md` §1 omit newer cases.~~ | **RESOLVED (M2):** Aligned `BRIEF.md` §§4.2/4.3/7.2 with `--target-cpu skylake`, capped 2-worker POSIX `pthread` pool, and integrated 24-hr energy + $\Delta H_1$ (alongside instantaneous power + $dH_1/dt$); added `TV-OPT-2E` and `TV-LIM-3D` to `AGENTS.md` §1 and `docs/ARCHITECTURE.md` §1. |
 
 ---
 
