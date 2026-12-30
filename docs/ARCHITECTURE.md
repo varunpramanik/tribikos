@@ -22,6 +22,7 @@ Tribikos/
 │   │   ├── __init__.py           # Package version, authorship, PHYSICAL_CORES_DEFAULT=2
 │   │   ├── cli.py                # `tribikos` CLI entry point (strictly no `trib` alias)
 │   │   ├── schemas.py            # Base-SI constants, Psat Horner coeffs & FFI ABI indices
+│   │   ├── kernels.py            # Typed Python loader & base-SI FFI bridge to Mojo .so (M2.5)
 │   │   ├── physics/              # Python/SciPy/IAPWS-IF97 reference oracle (M2)
 │   │   └── api/                  # FastAPI telemetry, presets & sweep routes (M3)
 │   └── mojo/
