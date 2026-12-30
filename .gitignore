@@ -1,0 +1,35 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Mojo build outputs
+*.so
+*.mojopkg
+.mojo_cache/
+
+# Node / Vite
+node_modules/
+web/dist/
+.vite/
+*.tsbuildinfo
+
+# OS / Editor junk
+.DS_Store
+.directory
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local environment / secrets
+.env
+.env.*
