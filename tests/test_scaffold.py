@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 import numpy as np
+import pytest
 from iapws.iapws97 import _PSat_T
 
 import tribikos
@@ -15,18 +16,23 @@ from tribikos.cli import main as cli_main
 from tribikos.schemas import (
     FFI_ABI_VERSION,
     LN_PSAT_HORNER_COEFFS,
+    MAX_STAGES,
     PARAM_VECTOR_LEN,
     PSAT_T_MAX_K,
     PSAT_T_MIN_K,
+    STAGE_PROFILE_FIELD_COUNT,
+    STAGE_PROFILE_VECTOR_LEN,
     SUMMARY_VECTOR_LEN,
     SWEEP_PLANE_COUNT,
     TELEMETRY_CHANNEL_COUNT,
     OpticalTrackingMode,
     ParamIdx,
     SolverStatusCode,
+    StageProfileFieldIdx,
     SummaryIdx,
     SweepPlaneIdx,
     TelemetryChannelIdx,
+    telemetry_buffer_len,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -76,15 +82,23 @@ def test_license_and_notice_copyright_attribution() -> None:
 def test_ffi_abi_schema_indices_contiguous() -> None:
     """Verify zero-ellipsis FFI ABI version and contiguous index layouts."""
     assert FFI_ABI_VERSION == 1
+    assert MAX_STAGES == 12
     assert PARAM_VECTOR_LEN == 20
     assert TELEMETRY_CHANNEL_COUNT == 8
-    assert SUMMARY_VECTOR_LEN == 12
+    assert SUMMARY_VECTOR_LEN == 14
+    assert STAGE_PROFILE_FIELD_COUNT == 6
+    assert STAGE_PROFILE_VECTOR_LEN == 72
     assert SWEEP_PLANE_COUNT == 5
 
     assert [int(i) for i in ParamIdx] == list(range(PARAM_VECTOR_LEN))
     assert [int(i) for i in TelemetryChannelIdx] == list(range(TELEMETRY_CHANNEL_COUNT))
     assert [int(i) for i in SummaryIdx] == list(range(SUMMARY_VECTOR_LEN))
+    assert [int(i) for i in StageProfileFieldIdx] == list(range(STAGE_PROFILE_FIELD_COUNT))
     assert [int(i) for i in SweepPlaneIdx] == list(range(SWEEP_PLANE_COUNT))
+    assert telemetry_buffer_len(1441) == 8 * 1441 + 86
+
+    with pytest.raises(ValueError, match="num_steps"):
+        telemetry_buffer_len(1)
 
     assert int(OpticalTrackingMode.DIURNAL_TRACKING) == 0
     assert int(OpticalTrackingMode.FIXED_ZENITH) == 1

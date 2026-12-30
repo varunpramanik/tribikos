@@ -217,6 +217,33 @@ At each quasi-steady cascade evaluation given Stage-1 state $(T_{K,1}, s_1)$:
      $$\varepsilon_{\text{energy}} = \frac{\big|E_{\text{in}} - E_{\text{out}} - \Delta H_1\big|}{\max\!\left(\int_0^T \dot{Q}_{\text{solar}}\,dt,\; E_{\text{in}},\; 1.0\right)}$$
   *(Note: Internal condensing fluxes $\dot{Q}_{\text{wall},i}$ cancel identically when summing Stage $1 \dots N$ control volumes, and the positive `max(...)` denominators prevent division by zero on zero-yield or overcast runs.)*
 
+### 4.4 Energy & Exergy Loss Accounting and Per-Stage Snapshot Contract (Tabs 2 & 3)
+To power the Stage Cascade Waterfall (Tab 2) and Exergy Losses breakdown (Tab 3) identically across Python and Mojo without redundant post-hoc re-solves:
+
+1. **Deterministic Peak-Production Stage Snapshot ($k_{\text{peak}}$):**
+   - Define the snapshot step index:
+     $$k_{\text{peak}} = \begin{cases} \arg\max_{0 \le k < K} \dot{m}_{d,\text{total}}(t_k) & \text{if } \max_{k} \dot{m}_{d,\text{total}}(t_k) > 0 \\ \arg\max_{0 \le k < K} T_{K,1}(t_k) & \text{otherwise (dormant/choked run)} \end{cases}$$
+     breaking ties by selecting the smallest index $k$.
+   - For each active stage $i \in \{1 \dots N\}$, report snapshot values at $t_{k_{\text{peak}}}$: $T_{K,i}(t_{k_{\text{peak}}})$, $T_{v,i}(t_{k_{\text{peak}}}) = T_{K,i} - \text{BPE}_i$, $\text{BPE}_i(t_{k_{\text{peak}}})$, $s_i(t_{k_{\text{peak}}})$, plus the 24-hour integrated stage distillate yield $M_{d,i} = \int_0^{T_{\text{day}}} \dot{m}_{d,i}(t)\,dt\;[\text{kg}]$ and the minimum stage scaling margin $\Delta T_{\text{margin},i,\min}$ across active steps (all steps for Stage 1; if Stages $2 \dots N$ never activate during a dormant run, set $T_{K,2\dots N} = T_{K,\text{sea}}$, $s_{2\dots N} = s_{\text{sea}}$ and evaluate $\Delta T_{\text{margin},i}$ at $t_{k_{\text{peak}}}$). Unused stage slots $i > N$ in native FFI arrays (`stage_idx in [N, 11]`) MUST be strictly zero-padded (`0.0`).
+2. **Closed First-Law Solar & Thermal Energy Split ($T_{\text{day}} = 86400\text{ s}$):**
+   - Raw incident solar energy on the aperture:
+     $$E_{\text{ap,inc}} = A_{\text{ap}} \int_0^{T_{\text{day}}} \Big[\text{DNI}(t)\cos\theta_{\text{inc}}(t) + \text{DHI}(t)\Big]\,dt \quad [\text{J}]$$
+   - Optical transmittance, diffuse rejection, fouling, and wave-tilt spill loss:
+     $$E_{\text{loss,opt}} = E_{\text{ap,inc}} - Q_{\text{solar,total}} \quad [\text{J}]$$
+   - Exact closed thermal allocation of absorbed solar energy $Q_{\text{solar,total}}$:
+     $$Q_{\text{solar,total}} = Q_{\text{loss},1,\text{total}} + Q_{\text{hull,total}} + \Delta H_{\text{streams,net}} + \Delta H_1$$
+     where $Q_{\text{loss},1,\text{total}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{loss},1}\,dt$ (`Q_LOSS_1_TOTAL_J`), $Q_{\text{hull,total}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{hull}}\,dt$ (`Q_HULL_TOTAL_J`), and $\Delta H_{\text{streams,net}} = \int_0^{T_{\text{day}}}\big[\sum_{i=1}^N \dot{m}_{d,i} h_{f,w}(T_{v,i}) + \dot{m}_{b,N} h_{\text{sw}}(T_{K,N}, s_N) - \dot{m}_f h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}})\big]\,dt$.
+3. **Closed Second-Law Thermal Exergy Balance (Dead State $T_0 = T_{K,\text{sea}}, s_0 = s_{\text{sea}}$):**
+   - Thermal exergy delivered to Stage 1 (`EXERGY_THERMAL_IN_TOTAL_J`):
+     $$\Xi_{\text{in}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{solar}}(t)\,\max\!\left(0.0,\; 1.0 - \frac{T_{K,\text{sea}}}{T_{K,1}(t)}\right)dt \quad [\text{J}]$$
+   - Stage-1 receiver heat-loss exergy:
+     $$\Xi_{\text{loss},1} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{loss},1}(t)\,\max\!\left(0.0,\; 1.0 - \frac{T_{K,\text{sea}}}{T_{K,1}(t)}\right)dt \quad [\text{J}]$$
+   - Reversible isothermal minimum separation work per kg pure distillate at recovery $R_w$, integrated analytically from the Sharqawy $\text{BPE}$ Clausius–Clapeyron relation $\frac{h_{fg,w}(T_{K,\text{sea}})}{T_{K,\text{sea}}}\,\frac{1}{R_w}\int_0^{R_w}\text{BPE}\!\left(T_{K,\text{sea}}, \frac{s_{\text{sea}}}{1 - r}\right)dr$:
+     $$w_{\min,\text{sep}}(T_{K,\text{sea}}, s_{\text{sea}}, R_w) = \frac{h_{fg,w}(T_{K,\text{sea}})}{T_{K,\text{sea}}}\left[\frac{A(T_{C,\text{sea}})\,s_{\text{sea}}^2}{1 - R_w} + B(T_{C,\text{sea}})\,s_{\text{sea}}\,\frac{-\ln(1 - R_w)}{R_w}\right] \quad [\text{J/kg}]$$
+     *(Reference checkpoints: $3,423.44\text{ J/kg}$ [$0.9493\text{ kWh/m}^3$] at $20.0^\circ\text{C}, s_{\text{sea}}=0.035, R_w=0.45$; $3,664.20\text{ J/kg}$ [$1.0160\text{ kWh/m}^3$] at $25.0^\circ\text{C}, s_{\text{sea}}=0.035, R_w=0.50$.)*
+   - Total internal cascade + hull condenser exergy destruction (BPE irreversibility, finite-$\Delta T$ heat transfer, brine discharge, and mixing):
+     $$\Xi_{\text{dest}} = \max\!\Big(0.0,\; \Xi_{\text{in}} - \Xi_{\text{loss},1} - M_{d,\text{total}}\,w_{\min,\text{sep}}\Big) \quad [\text{J}]$$
+
 ---
 
 ## 5. Ground-Truth Numerical Test Vectors (Mandatory `pytest` Assertions)

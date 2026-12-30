@@ -8,7 +8,7 @@ This operational playbook governs every AI agent and subagent working in **Tribi
 
 When specifications appear to conflict, follow this strict precedence order:
 1. **`PHYSICS_SPEC.md`** — Authoritative base-SI equations, Sharqawy correlations, scaling boundaries, 8-term Chebyshev `ln(P_sat)` coefficients, and exact 8-decimal V&V test vectors (`TV-SW-1A..1E`, `TV-OPT-2A..2D`, `TV-LIM-3A/3B`, `TV-PAR-3C`).
-2. **`docs/ARCHITECTURE.md` & `src/tribikos/schemas.py`** — Frozen `FFI_ABI_VERSION = 1` zero-copy index tables (`ParamIdx`, `TelemetryChannelIdx`, `SummaryIdx`, `SweepPlaneIdx`), concurrency rules, and the 4-zone Interactive Workbench UI contract.
+2. **`docs/ARCHITECTURE.md` & `src/tribikos/schemas.py`** — Frozen `FFI_ABI_VERSION = 1` zero-copy index tables (`ParamIdx`, `TelemetryChannelIdx`, `SummaryIdx`, `StageProfileFieldIdx`, `SweepPlaneIdx`), concurrency rules, and the 4-zone Interactive Workbench UI contract.
 3. **`BRIEF.md`** — Product vision, multi-agent orchestration hierarchy, licensing/attribution rules, and milestone PR lifecycle.
 4. **`TODOS.md`** — Living tracker for completed/pending milestone work, tracked tech debt (`TD-XX`), and deferred physics/engineering decisions (`DD-XX`).
 
@@ -81,7 +81,7 @@ Before writing or modifying any `.mojo` file, read `.agents/skills/modular-skill
   - `PythonModuleBuilder.def_function` supports **at most 6 `PythonObject` arguments** — pack scalar configs into `params_f64` (`ParamIdx`, length `20`) and flattened forcing into `forcing_f64` (`4 * K`).
   - Borrow 1-D C-contiguous little-endian `np.dtype('<f8')` buffers zero-copy via `std.python.numpy.from_numpy_array[DType.float64]`. For mutable outputs, bind `var out_mut = out_arr` locally and pin `_ = in_arr; _ = out_mut` past all pointer usage and `pthread_join` calls.
   - **100% Pure Base SI across FFI:** `K`, `Pa`, `kg`, `J`, `kg/s`, `kg_salt/kg_sw`. Never return `Liters`, `L/m²/day`, `°C`, or `g/kg` from Mojo; convert `kg -> L` strictly once at the API/UI display layer using `RHO_DISTILLATE_REF_KG_M3 = 998.2336`.
-  - Enforce all entry guards: writability, non-aliasing (`out_ptr != in_ptr`), exact lengths (`8*K + 12`, `5*n_stages*n_conc`), and integer checks (`|N - round(N)| < 1e-9` for `N in 1..12`; `|m - round(m)| < 1e-9` for tracking mode in `{0, 1}`).
+  - Enforce all entry guards: writability, non-aliasing (`out_ptr != in_ptr`), exact lengths (`8*K + 86` via `telemetry_buffer_len(K)`, `5*n_stages*n_conc`), and integer checks (`|N - round(N)| < 1e-9` for `N in 1..12`; `|m - round(m)| < 1e-9` for tracking mode in `{0, 1}`).
 
 ---
 

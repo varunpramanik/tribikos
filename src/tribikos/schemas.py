@@ -7,7 +7,8 @@ Python ↔ Mojo FFI buffers operate strictly in **base SI units**:
   vapor saturation domain ``[275.15, 410.15] K``)
 - Pressure: ``Pa`` (valid domain ``[700, 335_000] Pa``)
 - Mass: ``kg`` (including total freshwater yield ``M_distillate_total_kg``)
-- Energy / enthalpy: ``J`` (specific enthalpy in ``J/kg``, reference ``h_sw(273.15 K, s) = 0``)
+- Energy / enthalpy / exergy: ``J`` (specific enthalpy in ``J/kg``, reference
+  ``h_sw(273.15 K, s) = 0``)
 - Mass flow rate: ``kg/s``
 - Salinity (mass fraction): ``kg_salt/kg_sw`` (valid domain ``[0.0, 0.120] kg/kg``)
 - Specific heat capacity: ``J/(kg*K)`` (valid domain ``[3550, 4280] J/(kg*K)``;
@@ -60,6 +61,7 @@ LN_PSAT_HORNER_COEFFS: tuple[float, ...] = (
 # Mojo 1.3+ Zero-Copy FFI ABI Contract (Mirrored in docs/ARCHITECTURE.md §4.3)
 # ---------------------------------------------------------------------------
 FFI_ABI_VERSION: int = 1
+MAX_STAGES: int = 12
 
 
 class OpticalTrackingMode(IntEnum):
@@ -122,7 +124,7 @@ TELEMETRY_CHANNEL_COUNT: int = len(TelemetryChannelIdx)
 
 
 class SummaryIdx(IntEnum):
-    """Scalar summary & conservation slots appended at ``out_telemetry_f64[8*K : 8*K+12]``."""
+    """Scalar summary, exergy & residual slots at ``out_telemetry_f64[8*K : 8*K+14]``."""
 
     M_DISTILLATE_TOTAL_KG = 0
     GOR = 1
@@ -131,14 +133,42 @@ class SummaryIdx(IntEnum):
     MIN_SCALING_MARGIN_K = 4
     Q_SOLAR_TOTAL_J = 5
     Q_HULL_TOTAL_J = 6
-    RESIDUAL_WATER_MASS = 7
-    RESIDUAL_SALT_MASS = 8
-    RESIDUAL_ENERGY = 9
-    SOLVER_STATUS_CODE = 10
-    FFI_ABI_VERSION_ECHO = 11
+    Q_LOSS_1_TOTAL_J = 7
+    EXERGY_THERMAL_IN_TOTAL_J = 8
+    RESIDUAL_WATER_MASS = 9
+    RESIDUAL_SALT_MASS = 10
+    RESIDUAL_ENERGY = 11
+    SOLVER_STATUS_CODE = 12
+    FFI_ABI_VERSION_ECHO = 13
 
 
 SUMMARY_VECTOR_LEN: int = len(SummaryIdx)
+
+
+class StageProfileFieldIdx(IntEnum):
+    """Field index map for per-stage ``(6, MAX_STAGES)`` block at ``out_telemetry_f64[8*K+14:]``."""
+
+    STAGE_T_K_PEAK = 0
+    STAGE_T_V_PEAK = 1
+    STAGE_BPE_PEAK_K = 2
+    STAGE_SALINITY_PEAK_KG_KG = 3
+    STAGE_MIN_SCALING_MARGIN_K = 4
+    STAGE_M_DISTILLATE_KG = 5
+
+
+STAGE_PROFILE_FIELD_COUNT: int = len(StageProfileFieldIdx)
+STAGE_PROFILE_VECTOR_LEN: int = STAGE_PROFILE_FIELD_COUNT * MAX_STAGES
+
+
+def telemetry_buffer_len(num_steps: int) -> int:
+    """Return exact required 1-D length of ``out_telemetry_f64`` (``8 * K + 86``)."""
+    if num_steps < 2:
+        raise ValueError(f"num_steps must be >= 2, got {num_steps}")
+    return (
+        TELEMETRY_CHANNEL_COUNT * num_steps
+        + SUMMARY_VECTOR_LEN
+        + STAGE_PROFILE_VECTOR_LEN
+    )
 
 
 class SweepPlaneIdx(IntEnum):
@@ -165,6 +195,7 @@ __all__ = [
     "PSAT_T_MAX_K",
     "LN_PSAT_HORNER_COEFFS",
     "FFI_ABI_VERSION",
+    "MAX_STAGES",
     "OpticalTrackingMode",
     "SolverStatusCode",
     "ParamIdx",
@@ -173,6 +204,10 @@ __all__ = [
     "TELEMETRY_CHANNEL_COUNT",
     "SummaryIdx",
     "SUMMARY_VECTOR_LEN",
+    "StageProfileFieldIdx",
+    "STAGE_PROFILE_FIELD_COUNT",
+    "STAGE_PROFILE_VECTOR_LEN",
+    "telemetry_buffer_len",
     "SweepPlaneIdx",
     "SWEEP_PLANE_COUNT",
 ]

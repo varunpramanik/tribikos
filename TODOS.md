@@ -17,7 +17,8 @@
 - [x] Create `pyproject.toml`, `uv.lock`, serialized Kaby Lake `Makefile`, `src/tribikos/` skeleton, `docs/ARCHITECTURE.md`, and `tests/test_scaffold.py` (`92cbb5f`)
 - [x] Fill `LICENSE` copyright (`Copyright 2026 Varun Pramanik`), resolve all Astra 6.3 audit findings (exact `CaSO4` crossover `1.695307338425`, 8-decimal `TV-SW-1A..1E`, Sharqawy Eq. 54, frozen 8-term `LN_PSAT_HORNER_COEFFS` `< 1e-6`, pure-SI `FFI_ABI_VERSION = 1` index enums, 4-zone UI contract) (`35306be`)
 - [x] Resolve all 7 fresh-context Physics & Mojo FFI Critic findings and tune canonical 4-preset compact spar-buoy geometry (`A_wall = 0.020 m²`, `A_hull = 0.050 m²`, `M_1 = 12.0 kg`); receive unconditional Critic **PASS** (`ab0d87f`)
-- [x] Add root `AGENTS.md` and `TODOS.md` governance & tracking docs on `milestone/m1-architecture`
+- [x] Add root `AGENTS.md` and `TODOS.md` governance & tracking docs on `milestone/m1-architecture` (`5987ea2`)
+- [x] Restore `BRIEF.md` lines 162–177 and align FFI ABI v1 per-stage/exergy telemetry (`8*K + 86`), `PHYSICS_SPEC.md` §4.4, 3-tab Right Telemetry Deck, and M4 Colab notebook contract
 - [ ] **Gate:** Receive Varun's Milestone 1 sign-off, mark PR #1 ready, squash-merge into `main`, and sync trunk
 
 ### Milestone 2 — Pure-Python Multi-Physics Reference Oracle (`milestone/m2-python-oracle`)
@@ -41,13 +42,14 @@
 ### Milestone 3 — FastAPI Backend & 4-Zone Parametric Engineering Workbench (`milestone/m3-workbench-ui`)
 - [ ] Implement `src/tribikos/api/` FastAPI server (engine switcher `mojo` vs `python`, measured `solve_time_ms`, scenario presets, 2D tradespace sweep guarded by process-wide `threading.Semaphore(1)`, single-boundary `kg -> L` display conversion via `RHO_DISTILLATE_REF_KG_M3 = 998.2336`, `rom_hydrodynamics.json` upload/load)
 - [ ] Wire `tribikos` CLI (`src/tribikos/cli.py`) and `Makefile` `dev` target (`NODE_OPTIONS="--max-old-space-size=2048"`)
-- [ ] Scaffold & build `web/` (React 18 + TypeScript + Vite + Tailwind CSS + Plotly.js) implementing all 4 zones specified in `docs/ARCHITECTURE.md` §5: Top Header/KPI Bar, Left Bounded Control Rail, Center Interactive Animated SVG Spar-Buoy Cross-Section, and Right Plotly Analytics Rail (`N × C` contour heatmap, stage $T_K / T_v / \text{BPE}$ waterfall, 24-hr diurnal curves + conservation readout)
+- [ ] Scaffold & build `web/` (React 18 + TypeScript + Vite + Tailwind CSS + Plotly.js) implementing all 4 zones specified in `docs/ARCHITECTURE.md` §5 & `BRIEF.md` §8: Top Header/KPI Bar, Left Bounded Control Rail, Center Interactive Buoy Schematic (SVG), and Right Telemetry Deck (3 tabs: *24-Hr Diurnal Dynamics*, *Stage Cascade Waterfall*, *Exergy Losses & Live 2D Trade-Space Explorer*)
 - [ ] Add `tests/test_api.py` (`httpx` + FastAPI `TestClient`) and run serialized frontend `tsc` / `vite build`
+- [ ] **Visual Demo & Browser Verification Gate:** Verify zero browser console/API errors and capture browser screenshot artifacts across two presets comparing Python vs. Mojo `solve_time_ms` and rendering the 2D `N × C` contour heatmap
 - [ ] Run fresh-context **Workbench UX & Resilience Critic** audit, post V&V summary + Artifact, and squash-merge PR #4
 
-### Milestone 4 — Google Colab Hydrodynamic ROM & Final Documentation (`milestone/m4-colab-rom`)
-- [ ] Author `notebooks/tribikos_capytaine_rom.ipynb` running BEM spar-buoy hydrodynamics in `Capytaine` and exporting validated `rom_hydrodynamics.json`
-- [ ] Validate `rom_hydrodynamics.json` drop-in round-trip against `optics.py` and the Workbench API
+### Milestone 4 — Google Colab Level-2 Hydrodynamics & Final Documentation (`milestone/m4-colab-rom`)
+- [ ] Author self-contained `notebooks/colab_level2_surrogate.ipynb` ready for Google Colab running a **5,000-point Sobol global sensitivity analysis** and **`Capytaine` 3D linear wave RAO precomputation** exporting `rom_hydrodynamics.json`
+- [ ] Validate `rom_hydrodynamics.json` schema compatibility and drop-in round-trip locally against `optics.py` and the Workbench API
 - [ ] Perform final `README.md` documentation polish (strictly preserving `---\n*In honor of Mary the Jewess*` as the final two lines)
 - [ ] Run dual fresh-context Critics (**Physics & Mojo FFI** + **Workbench UX & Resilience**), post final V&V report + Artifact, and squash-merge PR #5
 
@@ -61,7 +63,7 @@
 | **`TD-02`** | Mojo FFI Arity | `PythonModuleBuilder.def_function` caps exported functions at 6 `PythonObject` arguments, requiring positional packing in `params_f64[20]` and `forcing_f64[4*K]`. | Mitigated by frozen `FFI_ABI_VERSION = 1` `IntEnum` maps (`src/tribikos/schemas.py`) and strict entry-length validation; keep Python & Mojo indices tested in lockstep. |
 | **`TD-03`** | Compiler Portability | `mojo 1.3.0` rejects `--target-cpu native` (`unknown target CPU 'native'`); `Makefile` defaults to `MOJO_TARGET_CPU ?= skylake` for Kaby Lake AVX2 safety. | Users on non-x86 (e.g., Apple Silicon `arm64`) must override `MOJO_TARGET_CPU` or omit `--target-cpu` (host default); consider auto-detecting `uname -m` in M2.5 `Makefile`. |
 | **`TD-04`** | Local Git Credential Config | Workstation `.git/config` uses an absolute repo-local path to the Antigravity GitHub plugin launcher (`gh auth git-credential`) plus `core.askPass = /bin/false` to prevent `ksshaskpass` hangs. | Strictly repo-local (never committed, never `--global`); harmless to external contributors cloning the repo. |
-| **`TD-05`** | Spec Truncation in `BRIEF.md` | `BRIEF.md` §8 ends mid-bullet at line 162 (`- **Center Interactive Buoy Schematic:** Live SVG cross-section`). | Mitigated by locking the complete, self-contained 4-zone UI contract in `docs/ARCHITECTURE.md` §5 without altering `BRIEF.md`. |
+| **`TD-05`** | ~~Spec Truncation in `BRIEF.md`~~ *(RESOLVED)* | ~~`BRIEF.md` §8 previously ended mid-bullet at line 162.~~ | **RESOLVED (M1):** Varun restored `BRIEF.md` lines 162–177 verbatim; `docs/ARCHITECTURE.md` §5, `PHYSICS_SPEC.md` §4.4, `schemas.py` (`8*K + 86`), and M3/M4 checklists are fully aligned. |
 
 ---
 

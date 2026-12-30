@@ -31,7 +31,8 @@ Tribikos/
 │   ├── test_physics_vv.py        # M2 conservation, scaling & vector V&V suite
 │   └── test_mojo_parity.py       # M2.5 Python ↔ Mojo <= 1e-5 parity & thread determinism
 ├── web/                          # React 18 + TS + Vite + Tailwind + Plotly workbench (M3)
-└── notebooks/                    # Google Colab Capytaine ROM & validation notebook (M4)
+└── notebooks/
+    └── colab_level2_surrogate.ipynb  # Colab 5,000-pt Sobol GSA & Capytaine 3D RAO (M4)
 ```
 
 ### Namespace Hygiene Guardrail
@@ -106,7 +107,7 @@ Verified locally against **`Mojo 1.3.0 (421b1046)`**, **`Python 3.14.4`**, and *
   1. **Dtype & Endianness:** Native little-endian IEEE-754 `np.dtype('<f8')` (`float64`), C-contiguous, `ndim == 1`.
   2. **Writability & Non-Aliasing:** Output buffers MUST be writable (`out.flags.writeable == True`) and have disjoint backing memory from every input buffer (`out_ptr != in_ptr`, non-overlapping spans).
   3. **Exact Length & Scalar Entry Guards:**
-     - `solve_diurnal_med_mojo`: `len(params_f64) == 20`; all 4 forcing arrays share equal length `K >= 2`; `len(out_telemetry_f64) == 8 * K + 12`.
+     - `solve_diurnal_med_mojo`: `len(params_f64) == 20`; all 4 forcing arrays share equal length `K >= 2`; `len(out_telemetry_f64) == telemetry_buffer_len(K) == 8 * K + 86` (`8 * K + 14 + 72`).
      - `sweep_tradespace_2d_mojo`: `len(params_f64) == 20`; `len(forcing_f64) % 4 == 0` and `len(forcing_f64) >= 8` (yielding `K = len(forcing_f64) // 4 >= 2`); `len(stages_f64) >= 1`; `len(conc_f64) >= 1`; `len(out_grid_f64) == 5 * len(stages_f64) * len(conc_f64)`.
      - `integrate_wave_optics_mojo`: `len(out_eta_f64) == len(off_axis_rad)`; `conc_ratio` in `[1.0, 15.0]`; `sigma_beam_rad > 0.0`.
   4. **Integer-Encoded Parameter Validation:** Every `N_stages` entry (in `params_f64[ParamIdx.N_STAGES]` and `stages_f64[:]`) MUST satisfy `|N - round(N)| < 1e-9` and `1 <= round(N) <= 12`; `params_f64[ParamIdx.OPTICAL_TRACKING_MODE]` MUST satisfy `|m - round(m)| < 1e-9` and `round(m) in {0, 1}`, raising a Python `ValueError` otherwise.
@@ -163,11 +164,14 @@ All index constants below are frozen in `src/tribikos/schemas.py` (`IntEnum`s) a
 
 1. **`solve_diurnal_med_mojo(params_f64, time_s, dni_w_m2, dhi_w_m2, solar_zenith_rad, out_telemetry_f64) -> PythonObject`** *(6 args)*
    - Forcing inputs (`length K >= 2`, base SI): `time_s` (`s`), `dni_w_m2` (`W/m^2`), `dhi_w_m2` (`W/m^2`), `solar_zenith_rad` (`rad`, used for both $\cos\theta_{\text{inc}} = \max(0, \cos\theta_z)$ and `fixed_zenith` pointing bias $\theta_{\text{bias}}$; wave-cycle homogenization uses `params_f64[18] = THETA_MAX_RAD`).
-   - Output `out_telemetry_f64` (flat length `8 * K + 12`):
-     - `out_telemetry_f64[ch * K : (ch + 1) * K]` for `ch` in `TelemetryChannelIdx` (`0..7`):
+   - Output `out_telemetry_f64` (flat length `telemetry_buffer_len(K) == 8 * K + 86 = 8 * K + 14 + 72`):
+     - **Time-Series Channels** `out_telemetry_f64[ch * K : (ch + 1) * K]` for `ch` in `TelemetryChannelIdx` (`0..7`):
        - `0: T_K_1` (`K`), `1: S_1_KG_KG` (`kg/kg`), `2: M_DOT_DISTILLATE_TOTAL_KG_S` (`kg/s`), `3: Q_SOLAR_W` (`W`), `4: Q_LOSS_1_W` (`W`), `5: Q_HULL_W` (`W`), `6: MIN_SCALING_MARGIN_K` (`K`), `7: STEP_STATUS_CODE` (`-1 / 0 / 1`).
-     - `out_telemetry_f64[8 * K + s]` for `s` in `SummaryIdx` (`0..11`):
-       - `0: M_DISTILLATE_TOTAL_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: S_MAX_KG_KG` (`kg/kg`), `4: MIN_SCALING_MARGIN_K` (`K`), `5: Q_SOLAR_TOTAL_J` (`J`), `6: Q_HULL_TOTAL_J` (`J`), `7: RESIDUAL_WATER_MASS`, `8: RESIDUAL_SALT_MASS`, `9: RESIDUAL_ENERGY`, `10: SOLVER_STATUS_CODE`, `11: FFI_ABI_VERSION_ECHO` (`1.0`).
+     - **Scalar Summary, Exergy & Residual Vector** `out_telemetry_f64[8 * K + s]` for `s` in `SummaryIdx` (`0..13`, length `14`):
+       - `0: M_DISTILLATE_TOTAL_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: S_MAX_KG_KG` (`kg/kg`), `4: MIN_SCALING_MARGIN_K` (`K`), `5: Q_SOLAR_TOTAL_J` (`J`), `6: Q_HULL_TOTAL_J` (`J`), `7: Q_LOSS_1_TOTAL_J` (`J`), `8: EXERGY_THERMAL_IN_TOTAL_J` (`J`), `9: RESIDUAL_WATER_MASS`, `10: RESIDUAL_SALT_MASS`, `11: RESIDUAL_ENERGY`, `12: SOLVER_STATUS_CODE`, `13: FFI_ABI_VERSION_ECHO` (`1.0`).
+     - **Per-Stage Snapshot & Yield Block** `out_telemetry_f64[8 * K + 14 + field * 12 + stage_idx]` for `field` in `StageProfileFieldIdx` (`0..5`) and `stage_idx` in `0..11` (`MAX_STAGES = 12`, flat length `72`):
+       - `0: STAGE_T_K_PEAK` (`K`), `1: STAGE_T_V_PEAK` (`K`), `2: STAGE_BPE_PEAK_K` (`K`), `3: STAGE_SALINITY_PEAK_KG_KG` (`kg/kg`), `4: STAGE_MIN_SCALING_MARGIN_K` (`K`), `5: STAGE_M_DISTILLATE_KG` (`kg`).
+       - **Deterministic Snapshot Rule ($k_{\text{peak}}$):** $k_{\text{peak}} = \arg\max_{0 \le k < K} \dot{m}_{d,\text{total}}(t_k)$ (smallest index on ties; if $\max_k \dot{m}_{d,\text{total}}(t_k) == 0$, use $\arg\max_k T_{K,1}(t_k)$ with $T_{K,2\dots N} = T_{K,\text{sea}}, s_{2\dots N} = s_{\text{sea}}$). `STAGE_MIN_SCALING_MARGIN_K` tracks $\min_k \Delta T_{\text{margin},i}(t_k)$ over active steps (all steps for Stage 1; evaluated at $t_{k_{\text{peak}}}$ for Stages $2 \dots N$ if never active). Unused stage slots `stage_idx in [N, 11]` MUST be strictly zero-padded (`0.0`).
    - **Whole-Run Status Aggregation Precedence:** Per-step `STEP_STATUS_CODE` reduces to `SummaryIdx.SOLVER_STATUS_CODE` and the returned Python `int` as: **`-1`** (`INFEASIBLE_OR_NONCONVERGED`) if *any* step returned `-1`; else **`0`** (`OK`) if *at least one* step was active (`0`); else **`1`** (`DORMANT_OR_BPE_CHOKED`) if *all* steps returned `1`.
 
 2. **`sweep_tradespace_2d_mojo(params_f64, stages_f64, conc_f64, forcing_f64, out_grid_f64, num_workers) -> PythonObject`** *(6 args)*
@@ -203,14 +207,10 @@ The browser-based workbench (`web/`, React 18 + TypeScript + Vite + Tailwind CSS
      - **MED Cascade:** Stage Count $N$ (`1–12`), Wall Condensation Regime (*Hydrophobic Dropwise* vs *Filmwise*), Recovery Ratio $R_w$.
      - **Metocean & Hydrodynamics:** Significant Wave Height $H_s$ ($\text{m}$), Peak Period $T_p$ ($\text{s}$), Spar Pitch Damping $\zeta$, Ambient Sea Temperature $T_{\text{sea}}$ (`°C`), plus optional drop-in `rom_hydrodynamics.json` indicator.
 
-3. **Zone 3 — Center Interactive SVG Spar-Buoy Cross-Section:**
-   - Live vector cross-section of the offshore spar-buoy synchronized directly to simulation telemetry:
-     - Animated ocean swell surface and spar angular pitch oscillation $\pm\Theta_{\max}$ with visual focal-cone ray overlay illustrating beam lock vs. angular spill outside $\theta_{\text{accept}}(C)$.
-     - Carbon-seeded volumetric Stage-1 quartz window & boiler chamber with temperature-mapped thermal glow and hemihydrate scaling indicator.
-     - Dynamic $N$-stage opaque MED cascade stack (`1–12` visible stages) showing per-stage temperature, vapor condensation direction, and gypsum wall-margin color cues.
-     - Submerged finned opaque hull condenser rejecting Stage-$N$ latent heat $\dot{Q}_{\text{hull}}$ into ambient seawater.
+3. **Zone 3 — Center Interactive Buoy Schematic:**
+   - Live SVG cross-section synchronized directly to simulation telemetry, showing the **waterline**, **dynamic wave pitch angle vs. optical acceptance cone**, **color-mapped stage temperatures ($T_1 \dots T_N$)**, **submerged cooling fins**, and unmistakable **badge warnings** when gypsum scaling thresholds are crossed or wave pitch spills the focal beam.
 
-4. **Zone 4 — Right Plotly Analytics Rail (Tabbed / Stacked Instruments):**
-   - **2D Tradespace Contour Heatmap (`N × C`):** Powered by single-call `sweep_tradespace_2d_mojo`, displaying Daily Yield (`L/m²/day`) or GOR contours overlaid with the `CRITICAL_GYPSUM_SCALE` hatch boundary and a live crosshair pinned to the active `(N, C)` design point (clicking a cell updates sliders directly).
-   - **Stage-by-Stage Temperature & BPE Waterfall:** Plots $T_{K,i}$, $T_{v,i}$, cumulative $\sum \text{BPE}_i$ loss bars, and stage scaling margins across stages $1 \dots N$ down to $T_{K,\text{sea}}$ to expose BPE choking visually.
-   - **24-Hour Diurnal Telemetry Curves:** Synchronized time series of $\dot{Q}_{\text{solar}}(t)$, $\dot{Q}_{\text{hull}}(t)$, Stage-1 temperature $T_1(t)$, and freshwater production rate $\dot{m}_d(t)$, plus a collapsible First-Law conservation residual readout ($\varepsilon_{\text{mass}}, \varepsilon_{\text{salt}}, \varepsilon_{\text{energy}}$).
+4. **Zone 4 — Right Telemetry Deck (3 Tabs):**
+   - ***Tab 1 — 24-Hr Diurnal Dynamics:*** DNI/DHI solar curve, $T_1(t)$ trajectory against hemihydrate/alkaline scaling thresholds, hourly distillate flow, and a collapsible First-Law conservation residual readout ($\varepsilon_{\text{mass}}, \varepsilon_{\text{salt}}, \varepsilon_{\text{energy}}$).
+   - ***Tab 2 — Stage Cascade Waterfall:*** Per-stage saturation temperature $T_{v,i}$ & brine temperature $T_{K,i}$, parasitic $\text{BPE}_i$ penalty bars, per-stage scaling margin cues, and stage-by-stage 24-hr water output $M_{d,i}$ (populated directly from `StageProfileFieldIdx` in `out_telemetry_f64`).
+   - ***Tab 3 — Exergy Losses & Live 2D Trade-Space Explorer:*** First-Law energy & Second-Law exergy loss breakdown ($E_{\text{loss,opt}}, Q_{\text{loss},1}, Q_{\text{hull}}, \Xi_{\text{in}}, \Xi_{\text{loss},1}, M_d w_{\min,\text{sep}}, \Xi_{\text{dest}}$ per `PHYSICS_SPEC.md` §4.4) plus a live **2D Contour Heatmap** (powered by single-call `sweep_tradespace_2d_mojo`) plotting Daily Yield (`L/m²/day`) across Stage Count $N$ vs. Concentration $C$ with the gypsum-scaling boundary curve overlaid and interactive crosshair click-to-select.
