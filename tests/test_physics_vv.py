@@ -86,6 +86,25 @@ from tribikos.schemas import (
 _F8_LE = np.dtype("<f8")
 
 
+def _assert_telemetry_abi_roundtrip(res: DiurnalResult, n_stages: int) -> None:
+    """Assert FFI ABI v1 ``8*K + 86`` pack/unpack round-trip and unused-stage zero-padding."""
+    buf = pack_telemetry_buffer(res)
+    assert buf.shape == (telemetry_buffer_len(res.num_steps),)
+    assert buf.dtype == _F8_LE
+    assert bool(np.all(np.isfinite(buf)))
+
+    stage_block_start = TELEMETRY_CHANNEL_COUNT * res.num_steps + SUMMARY_VECTOR_LEN
+    stage_block = buf[stage_block_start:].reshape((STAGE_PROFILE_FIELD_COUNT, MAX_STAGES))
+    if n_stages < MAX_STAGES:
+        assert bool(np.all(stage_block[:, n_stages:] == 0.0))
+
+    unpacked = unpack_telemetry_buffer(buf, res.num_steps, n_stages=n_stages)
+    assert unpacked.summary == res.summary
+    assert unpacked.stage_profiles == res.stage_profiles
+    assert np.array_equal(unpacked.t_k_1, res.t_k_1)
+    assert np.array_equal(unpacked.step_status_code, res.step_status_code)
+
+
 # ===========================================================================
 # Module-Scoped Fixtures (Avoid Re-Running Expensive 24-Hr Presets)
 # ===========================================================================
@@ -550,7 +569,9 @@ def test_suite3_out_of_domain_guards_return_infeasible() -> None:
         )
         assert cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
 
-    # Extreme overheating diurnal scenario exits [278.15, 408.15] K -> whole-run status -1
+    # Extreme overheating, high-salinity (> 0.120), and sub-278.15 K cooling
+    # must return whole-run status -1 with at least one step_status_code == -1.0
+    # across BOTH rk45 and rk4_substep integrators.
     cfg_overheat = SimulationConfig(
         aperture_area_m2=25.0,
         concentration_ratio=15.0,
@@ -566,15 +587,147 @@ def test_suite3_out_of_domain_guards_return_infeasible() -> None:
         t_sea_k=310.0,
         hs_m=0.0,
     )
-    t_short = np.linspace(0.0, 120.0, 13, dtype=_F8_LE)
     f_hot = DiurnalForcing(
-        time_s=t_short,
+        time_s=np.linspace(0.0, 120.0, 13, dtype=_F8_LE),
         dni_w_m2=np.full(13, 1000.0, dtype=_F8_LE),
         dhi_w_m2=np.zeros(13, dtype=_F8_LE),
         solar_zenith_rad=np.zeros(13, dtype=_F8_LE),
     )
-    res_hot = solve_diurnal_med_python(cfg_overheat, forcing=f_hot, integrator="rk4_substep")
-    assert res_hot.summary.solver_status_code is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
+
+    cfg_high_salt = SimulationConfig(
+        aperture_area_m2=5.0,
+        concentration_ratio=5.0,
+        n_stages=6,
+        holdup_mass_1_kg=1.0,
+        recovery_ratio=0.65,
+        s_sea_kg_kg=0.060,
+        t_sea_k=305.0,
+        hs_m=0.0,
+    )
+    f_salt = DiurnalForcing(
+        time_s=np.linspace(0.0, 3600.0, 31, dtype=_F8_LE),
+        dni_w_m2=np.full(31, 1000.0, dtype=_F8_LE),
+        dhi_w_m2=np.zeros(31, dtype=_F8_LE),
+        solar_zenith_rad=np.zeros(31, dtype=_F8_LE),
+    )
+
+    cfg_subcool = SimulationConfig(
+        aperture_area_m2=25.0,
+        concentration_ratio=1.0,
+        n_stages=1,
+        holdup_mass_1_kg=1.0,
+        u_win_w_m2_k=50.0,
+        ua_shell_w_k=50.0,
+        tau_clean=1.0,
+        tau_spray=1.0,
+        alpha_vol=1.0,
+        t_sea_k=279.0,
+        t_amb_k=273.15,
+        hs_m=0.0,
+    )
+    f_dark_short = DiurnalForcing(
+        time_s=np.array([0.0, 120.0], dtype=_F8_LE),
+        dni_w_m2=np.zeros(2, dtype=_F8_LE),
+        dhi_w_m2=np.zeros(2, dtype=_F8_LE),
+        solar_zenith_rad=np.zeros(2, dtype=_F8_LE),
+    )
+
+    for cfg_case, forcing_case in (
+        (cfg_overheat, f_hot),
+        (cfg_high_salt, f_salt),
+        (cfg_subcool, f_dark_short),
+    ):
+        for integ in ("rk45", "rk4_substep"):
+            res = solve_diurnal_med_python(cfg_case, forcing=forcing_case, integrator=integ)
+            assert res.summary.solver_status_code is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
+            assert bool(np.any(res.step_status_code == -1.0))
+
+
+def test_non_uniform_forcing_narrow_pulse_exact_capture() -> None:
+    """Verify segment-by-segment RK45 & RK4 capture a narrow 5000 J pulse without skipping."""
+    cfg = SimulationConfig(
+        aperture_area_m2=1.0,
+        concentration_ratio=1.0,
+        n_stages=1,
+        holdup_mass_1_kg=12.0,
+        u_win_w_m2_k=0.0,
+        ua_shell_w_k=0.0,
+        tau_clean=1.0,
+        tau_spray=1.0,
+        alpha_vol=1.0,
+        t_sea_k=293.15,
+        s_sea_kg_kg=0.035,
+        hs_m=0.0,
+    )
+    forcing = DiurnalForcing(
+        time_s=np.array([0.0, 3600.0, 3605.0, 3610.0, 7200.0], dtype=_F8_LE),
+        dni_w_m2=np.array([0.0, 0.0, 1000.0, 0.0, 0.0], dtype=_F8_LE),
+        dhi_w_m2=np.zeros(5, dtype=_F8_LE),
+        solar_zenith_rad=np.zeros(5, dtype=_F8_LE),
+    )
+
+    for integ in ("rk45", "rk4_substep"):
+        res = solve_diurnal_med_python(cfg, forcing=forcing, integrator=integ)
+        assert res.summary.q_solar_total_j == pytest.approx(5000.0, rel=1.0e-10)
+        assert res.diagnostics is not None
+        assert res.diagnostics.delta_h_1_j == pytest.approx(5000.0, rel=1.0e-10)
+        assert res.summary.residual_energy < 1.0e-12
+
+
+def test_coarse_grid_mid_interval_domain_excursion_vs_borderline_valid() -> None:
+    """Verify accepted-trajectory checking distinguishes borderline-valid vs >408.15 K peak."""
+    cfg = SimulationConfig(
+        aperture_area_m2=25.0,
+        concentration_ratio=3.0,
+        n_stages=1,
+        holdup_mass_1_kg=1.0,
+        u_win_w_m2_k=10.0,
+        ua_shell_w_k=50.0,
+        u_hull_override_w_m2_k=500.0,
+        a_hull_m2=0.010,
+        tau_clean=1.0,
+        tau_spray=1.0,
+        alpha_vol=1.0,
+        t_sea_k=310.0,
+        t_amb_k=280.0,
+        s_sea_kg_kg=0.035,
+        hs_m=0.0,
+    )
+
+    for dni0, expected_status in (
+        (1425.0, SolverStatusCode.OK),
+        (1428.0, SolverStatusCode.OK),
+        (1429.2, SolverStatusCode.INFEASIBLE_OR_NONCONVERGED),
+    ):
+        forcing = DiurnalForcing(
+            time_s=np.array([0.0, 60.0], dtype=_F8_LE),
+            dni_w_m2=np.array([dni0, 0.0], dtype=_F8_LE),
+            dhi_w_m2=np.zeros(2, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(2, dtype=_F8_LE),
+        )
+        for integ in ("rk45", "rk4_substep"):
+            res = solve_diurnal_med_python(cfg, forcing=forcing, integrator=integ)
+            assert res.summary.solver_status_code is expected_status
+            if expected_status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
+                assert float(res.step_status_code[-1]) == -1.0
+            else:
+                assert not bool(np.any(res.step_status_code == -1.0))
+
+
+def test_dark_zero_irradiance_diurnal_run() -> None:
+    """Verify completely dark 24-hr run stays dormant with zero yield and clean ABI round-trip."""
+    cfg = get_preset("san_diego_clear_summer").model_copy(
+        update={"peak_dni_w_m2": 0.0, "peak_dhi_w_m2": 0.0}
+    )
+    for integ in ("rk45", "rk4_substep"):
+        res = solve_diurnal_med_python(cfg, dt_s=300.0, integrator=integ)
+        assert res.summary.solver_status_code is SolverStatusCode.DORMANT_OR_BPE_CHOKED
+        assert res.summary.m_distillate_total_kg == 0.0
+        assert res.summary.gor == 0.0
+        assert res.diagnostics is not None
+        assert res.diagnostics.k_peak == 0
+        assert all(math.isfinite(p.min_scaling_margin_k) for p in res.stage_profiles)
+        _assert_telemetry_abi_roundtrip(res, cfg.n_stages)
 
 
 def test_suite3_tv_lim_3d_idle_subthreshold_warming_and_stored_exergy() -> None:
@@ -723,17 +876,7 @@ def test_suite5_preset_conservation_monotonicity_and_step_halving(
         assert delta_m_salt_1 == pytest.approx(0.02807, rel=2.0e-2)
 
     # FFI ABI v1 8*K + 86 buffer pack/unpack round-trip + unused stage zero-padding
-    buf = pack_telemetry_buffer(r60)
-    assert buf.shape == (telemetry_buffer_len(r60.num_steps),)
-    assert buf.dtype == _F8_LE
-    stage_block_start = TELEMETRY_CHANNEL_COUNT * r60.num_steps + SUMMARY_VECTOR_LEN
-    stage_block = buf[stage_block_start:].reshape((STAGE_PROFILE_FIELD_COUNT, MAX_STAGES))
-    if cfg.n_stages < MAX_STAGES:
-        assert bool(np.all(stage_block[:, cfg.n_stages :] == 0.0))
-    unpacked = unpack_telemetry_buffer(buf, r60.num_steps, n_stages=cfg.n_stages)
-    assert unpacked.summary == r60.summary
-    assert unpacked.stage_profiles == r60.stage_profiles
-    assert np.array_equal(unpacked.t_k_1, r60.t_k_1)
+    _assert_telemetry_abi_roundtrip(r60, cfg.n_stages)
     assert diag.k_peak == int(np.argmax(r60.m_dot_distillate_total_kg_s))
 
     # Per-step active-stage monotonicity & mass/salt/energy conservation (< 1e-6)
@@ -806,19 +949,7 @@ def test_suite5_rk45_vs_rk4_substep_parity_and_telemetry_abi_roundtrip(
     assert r_rk4.summary.residual_energy < 1.0e-5
 
     # FFI ABI v1 8*K + 86 buffer pack/unpack round-trip + unused stage zero-padding
-    buf = pack_telemetry_buffer(r_rk45)
-    assert buf.shape == (telemetry_buffer_len(r_rk45.num_steps),)
-    assert buf.dtype == _F8_LE
-
-    stage_block_start = TELEMETRY_CHANNEL_COUNT * r_rk45.num_steps + SUMMARY_VECTOR_LEN
-    stage_block = buf[stage_block_start:].reshape((STAGE_PROFILE_FIELD_COUNT, MAX_STAGES))
-    if cfg.n_stages < MAX_STAGES:
-        assert bool(np.all(stage_block[:, cfg.n_stages :] == 0.0))
-
-    unpacked = unpack_telemetry_buffer(buf, r_rk45.num_steps, n_stages=cfg.n_stages)
-    assert unpacked.summary == r_rk45.summary
-    assert unpacked.stage_profiles == r_rk45.stage_profiles
-    assert np.array_equal(unpacked.t_k_1, r_rk45.t_k_1)
+    _assert_telemetry_abi_roundtrip(r_rk45, cfg.n_stages)
     assert r_rk45.diagnostics is not None
     assert r_rk45.diagnostics.k_peak == int(np.argmax(r_rk45.m_dot_distillate_total_kg_s))
 

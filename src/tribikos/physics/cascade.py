@@ -24,6 +24,12 @@ T_BRINE_MAX_K: float = 408.15
 S_BRINE_MIN_KG_KG: float = 0.0
 S_BRINE_MAX_KG_KG: float = 0.120
 
+# Extended mathematical guard rails used ONLY during unaccepted RK trial stage evaluations
+_T_TRIAL_MIN_K: float = 260.0
+_T_TRIAL_MAX_K: float = 445.0
+_S_TRIAL_MIN_KG_KG: float = -1.0e-6
+_S_TRIAL_MAX_KG_KG: float = 0.155
+
 
 def effective_hull_u_w_m2_k(
     hs_m: float,
@@ -142,11 +148,21 @@ def _infeasible_solution(
     )
 
 
-def _domain_valid_stage(t_k: float, s: float) -> bool:
+def _domain_valid_stage(
+    t_k: float,
+    s: float,
+    *,
+    allow_trial_extrapolation: bool = False,
+) -> bool:
+    if not (math.isfinite(t_k) and math.isfinite(s)):
+        return False
+    if allow_trial_extrapolation:
+        return (
+            _T_TRIAL_MIN_K <= t_k <= _T_TRIAL_MAX_K
+            and _S_TRIAL_MIN_KG_KG <= s <= _S_TRIAL_MAX_KG_KG
+        )
     return (
-        math.isfinite(t_k)
-        and math.isfinite(s)
-        and T_BRINE_MIN_K <= t_k <= T_BRINE_MAX_K
+        T_BRINE_MIN_K <= t_k <= T_BRINE_MAX_K
         and S_BRINE_MIN_KG_KG <= s <= S_BRINE_MAX_KG_KG
     )
 
@@ -233,6 +249,7 @@ def solve_med_cascade(
     recovery_ratio: float,
     compute_scaling: bool = True,
     warm_start: tuple[list[float], list[float]] | None = None,
+    allow_trial_extrapolation: bool = False,
 ) -> CascadeSolution:
     """Solve the quasi-steady ``N``-stage forward-feed MED cascade (base SI).
 
@@ -248,7 +265,7 @@ def solve_med_cascade(
 
     # 1. Out-of-domain guard first
     if not (
-        _domain_valid_stage(t_k_1, s_1)
+        _domain_valid_stage(t_k_1, s_1, allow_trial_extrapolation=allow_trial_extrapolation)
         and _domain_valid_stage(t_sea_k, s_sea)
         and math.isfinite(u_wall_w_m2_k)
         and u_wall_w_m2_k > 0.0
@@ -265,12 +282,14 @@ def solve_med_cascade(
             n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
         )
 
+    s_1_eval = max(0.0, s_1) if allow_trial_extrapolation else s_1
+
     # 2. Sub-threshold Stage-1 vapor check (T_{v,1} <= T_sea)
-    bpe_1 = bpe_sw(t_k_1, s_1)
+    bpe_1 = bpe_sw(t_k_1, s_1_eval)
     t_v_1 = t_k_1 - bpe_1
     if t_v_1 <= t_sea_k:
         return _dormant_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1_eval, t_sea_k=t_sea_k, s_sea=s_sea
         )
 
     ua_wall = u_wall_w_m2_k * a_wall_m2
@@ -284,7 +303,7 @@ def solve_med_cascade(
         m_dot_f = m_dot_d1 / recovery_ratio
         m_dot_b1 = m_dot_f - m_dot_d1
         scaling_1 = (
-            (evaluate_stage_scaling(t_k_1, s_1, is_volumetric_stage1=True),)
+            (evaluate_stage_scaling(t_k_1, s_1_eval, is_volumetric_stage1=True),)
             if compute_scaling
             else ()
         )
@@ -297,7 +316,7 @@ def solve_med_cascade(
             t_k_stages=(t_k_1,),
             t_v_stages=(t_v_1,),
             bpe_stages_k=(bpe_1,),
-            s_stages_kg_kg=(s_1,),
+            s_stages_kg_kg=(s_1_eval,),
             q_wall_stages_w=(0.0,),
             q_hull_w=q_hull,
             scaling_stages=scaling_1,
@@ -309,7 +328,7 @@ def solve_med_cascade(
         t_k = list(warm_start[0])
         s = list(warm_start[1])
         t_k[0] = t_k_1
-        s[0] = s_1
+        s[0] = s_1_eval
     else:
         t_k = [
             t_k_1 - dt_total * (float(i) / float(n_stages))
@@ -318,8 +337,8 @@ def solve_med_cascade(
         # Initial salinity profile assuming equal vapor split x_i = R_w / N
         x_init = recovery_ratio / float(n_stages)
         y_1_init = 1.0 - x_init
-        s = [s_1 * (y_1_init / (1.0 - float(i + 1) * x_init)) for i in range(n_stages)]
-        s[0] = s_1
+        s = [s_1_eval * (y_1_init / (1.0 - float(i + 1) * x_init)) for i in range(n_stages)]
+        s[0] = s_1_eval
 
     converged = False
     choked = False
@@ -385,7 +404,7 @@ def solve_med_cascade(
 
         dt_avail = dt_total - sum_bpe
         t_new[0] = t_k_1
-        s_new[0] = s_1
+        s_new[0] = s_1_eval
         y0 = y_cur[0]
 
         if dt_avail <= 0.0:
@@ -396,7 +415,7 @@ def solve_med_cascade(
                 ti_next = t_new[i - 1] - bpe_cur[i - 1]
                 if ti_next < t_sea_k:
                     ti_next = t_sea_k
-                si_next = s_1 * (y0 / y_cur[i])
+                si_next = s_1_eval * (y0 / y_cur[i])
                 t_new[i] = ti_next
                 s_new[i] = si_next
                 dti = abs(ti_next - t_k[i])
@@ -425,7 +444,7 @@ def solve_med_cascade(
         max_ds_err = 0.0
         for i in range(1, n_stages):
             ti_next = t_new[i - 1] - bpe_cur[i - 1] - m_dot_f * r_terms[i - 1]
-            si_next = s_1 * (y0 / y_cur[i])
+            si_next = s_1_eval * (y0 / y_cur[i])
             t_new[i] = ti_next
             s_new[i] = si_next
             dti = abs(ti_next - t_k[i])
@@ -466,7 +485,9 @@ def solve_med_cascade(
 
     # Strict domain & positivity checks on converged active state
     for i in range(n_stages):
-        if not _domain_valid_stage(t_k[i], s[i]):
+        if not _domain_valid_stage(
+            t_k[i], s[i], allow_trial_extrapolation=allow_trial_extrapolation
+        ):
             return _infeasible_solution(
                 n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
             )

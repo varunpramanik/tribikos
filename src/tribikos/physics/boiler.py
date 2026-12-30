@@ -7,8 +7,12 @@ Implements ``PHYSICS_SPEC.md`` §§4.2–4.4 strictly in base SI units:
 - Geometry-coupled Stage-1 receiver loss ``A_abs(C) = A_ap / C``.
 - Piecewise-linear interpolation of discrete forcing arrays at every internal
   ODE substep, matching Mojo FFI forcing identically.
-- Adaptive ``scipy.integrate.solve_ivp(..., method="RK45")`` reference oracle
-  and stability-bounded substepped fixed-order ``RK4`` integrator.
+- Interval-by-interval adaptive ``scipy.integrate.RK45`` reference oracle
+  (never stepping over narrow forcing pulses or piecewise-linear knots) and
+  stability-bounded substepped fixed-order ``RK4`` integrator.
+- Exact accepted-trajectory domain checking (avoiding false positives on
+  unaccepted RK trial stages while catching mid-interval domain excursions) and
+  consistent ``STEP_STATUS_CODE`` -> ``SOLVER_STATUS_CODE`` propagation.
 - Deterministic peak-production stage snapshot (``k_peak``), whole-run status
   precedence (``-1 > 0 > 1``), and FFI ABI v1 telemetry packaging.
 """
@@ -20,7 +24,7 @@ from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.integrate import solve_ivp  # type: ignore[import-untyped]
+from scipy.integrate import RK45  # type: ignore[import-untyped]
 
 from tribikos.physics.cascade import (
     S_BRINE_MAX_KG_KG,
@@ -41,6 +45,7 @@ from tribikos.physics.optics import (
 )
 from tribikos.physics.scaling import evaluate_stage_scaling
 from tribikos.physics.seawater import (
+    bpe_sw,
     h_f_w,
     h_sw,
     h_vapor,
@@ -62,6 +67,16 @@ from tribikos.schemas import (
 
 _F8_LE = np.dtype("<f8")
 
+# Safe mathematical guard rails for unaccepted RK trial stage evaluations
+_T_TRIAL_MIN_K = 260.0
+_T_TRIAL_MAX_K = 445.0
+_S_TRIAL_MIN_KG_KG = -1.0e-6
+_S_TRIAL_MAX_KG_KG = 0.155
+
+# Boundary-proximity thresholds for dense interior excursion scanning
+_T_BOUNDARY_MARGIN_K = 5.0
+_S_BOUNDARY_MARGIN = 0.005
+
 # Augmented ODE state indices (14 scalar invariants + N per-stage yields)
 _IDX_M_SALT_1 = 0
 _IDX_H_1 = 1
@@ -78,6 +93,10 @@ _IDX_XI_IN = 11
 _IDX_XI_LOSS_1 = 12
 _IDX_E_AP_INC = 13
 _IDX_STAGE_MD_BASE = 14
+
+
+class _TrialStageOverflowError(Exception):
+    """Internal signal raised when an unaccepted RK trial stage leaves mathematical guards."""
 
 
 def receiver_heat_loss_w(
@@ -116,20 +135,48 @@ def _recover_stage1_state(
     h_1: float,
     holdup_mass_1_kg: float,
     t_guess_k: float,
+    *,
+    allow_trial_extrapolation: bool = False,
 ) -> tuple[float, float] | None:
     """Recover ``(t_k_1, s_1)`` from conserved ``(M_salt_1, H_1)``, or ``None`` if out of domain."""
     if not (math.isfinite(m_salt_1) and math.isfinite(h_1)):
         return None
     s_1 = m_salt_1 / holdup_mass_1_kg
-    if s_1 < S_BRINE_MIN_KG_KG or s_1 > S_BRINE_MAX_KG_KG:
-        return None
+    if allow_trial_extrapolation:
+        if s_1 < _S_TRIAL_MIN_KG_KG or s_1 > _S_TRIAL_MAX_KG_KG:
+            return None
+        s_eval = max(0.0, s_1)
+    else:
+        if s_1 < S_BRINE_MIN_KG_KG or s_1 > S_BRINE_MAX_KG_KG:
+            return None
+        s_eval = s_1
+
     try:
-        t_k_1 = temperature_from_enthalpy_sw(h_1 / holdup_mass_1_kg, s_1, t_guess_k=t_guess_k)
+        t_k_1 = temperature_from_enthalpy_sw(
+            h_1 / holdup_mass_1_kg, s_eval, t_guess_k=t_guess_k
+        )
     except ValueError:
         return None
-    if not math.isfinite(t_k_1) or t_k_1 < T_BRINE_MIN_K or t_k_1 > T_BRINE_MAX_K:
+
+    if not math.isfinite(t_k_1):
         return None
+    if allow_trial_extrapolation:
+        if t_k_1 < _T_TRIAL_MIN_K or t_k_1 > _T_TRIAL_MAX_K:
+            return None
+    else:
+        if t_k_1 < T_BRINE_MIN_K or t_k_1 > T_BRINE_MAX_K:
+            return None
     return t_k_1, s_1
+
+
+def _near_domain_boundary(t_k_1: float, s_1: float) -> bool:
+    """Return True when Stage-1 state is close enough to bounds to scan interior peaks."""
+    return (
+        t_k_1 >= T_BRINE_MAX_K - _T_BOUNDARY_MARGIN_K
+        or t_k_1 <= T_BRINE_MIN_K + _T_BOUNDARY_MARGIN_K
+        or s_1 >= S_BRINE_MAX_KG_KG - _S_BOUNDARY_MARGIN
+        or s_1 <= S_BRINE_MIN_KG_KG + _S_BOUNDARY_MARGIN
+    )
 
 
 def solve_diurnal_med_python(
@@ -156,7 +203,7 @@ def solve_diurnal_med_python(
     rom:
         Optional drop-in ``HydrodynamicROM`` (``rom_hydrodynamics.json``).
     integrator:
-        ``"rk45"`` (default adaptive ``scipy.integrate.solve_ivp`` oracle) or
+        ``"rk45"`` (default segment-by-segment adaptive ``RK45`` oracle) or
         ``"rk4_substep"`` (stability-bounded fixed-order RK4 reference).
     max_substep_s:
         Upper ceiling on internal integration step size (default ``10.0 s``).
@@ -235,15 +282,23 @@ def solve_diurnal_med_python(
 
     t_guess_box = [t_sea]
     warm_box: list[tuple[list[float], list[float]] | None] = [None]
+    # Strict Stage-1 salinity bound guaranteeing terminal s_N < s_1 / (1 - R_w) <= S_BRINE_MAX
+    s_1_guaranteed_safe_max = S_BRINE_MAX_KG_KG * (1.0 - config.recovery_ratio)
 
-    def evaluate_rhs(t_s: float, y: NDArray[np.float64]) -> tuple[NDArray[np.float64], bool]:
+    def evaluate_rhs_trial(t_s: float, y: NDArray[np.float64]) -> tuple[NDArray[np.float64], bool]:
+        """Evaluate ODE RHS during unaccepted RK trial stage evaluations."""
         dy = np.zeros(state_dim, dtype=_F8_LE)
         recovered = _recover_stage1_state(
-            float(y[_IDX_M_SALT_1]), float(y[_IDX_H_1]), m_1, t_guess_box[0]
+            float(y[_IDX_M_SALT_1]),
+            float(y[_IDX_H_1]),
+            m_1,
+            t_guess_box[0],
+            allow_trial_extrapolation=True,
         )
         if recovered is None:
             return dy, True
         t_k_1, s_1 = recovered
+        s_1_eval = max(0.0, s_1)
         t_guess_box[0] = t_k_1
 
         dni, dhi, theta_z = interpolate_forcing_linear(t_s, diurnal_forcing)
@@ -286,6 +341,7 @@ def solve_diurnal_med_python(
             recovery_ratio=config.recovery_ratio,
             compute_scaling=False,
             warm_start=warm_box[0],
+            allow_trial_extrapolation=True,
         )
         if cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
             return dy, True
@@ -301,10 +357,10 @@ def solve_diurnal_med_python(
         s_n = cas.s_stages_kg_kg[n_stages - 1]
         t_k_n = cas.t_k_stages[n_stages - 1]
 
-        h_1_spec = h_sw(t_k_1, s_1)
+        h_1_spec = h_sw(t_k_1, s_1_eval)
         h_v_1 = h_vapor(t_k_1, cas.t_v_stages[0])
 
-        dy[_IDX_M_SALT_1] = m_dot_f * s_sea - m_dot_b1 * s_1
+        dy[_IDX_M_SALT_1] = m_dot_f * s_sea - m_dot_b1 * s_1_eval
         dy[_IDX_H_1] = (
             q_solar
             - q_loss_1
@@ -335,66 +391,270 @@ def solve_diurnal_med_python(
         dy[_IDX_E_AP_INC] = e_ap_inc_rate
         return dy, False
 
-    any_infeasible = False
-    y_history = np.zeros((state_dim, num_steps), dtype=_F8_LE)
-
-    if integrator == "rk45":
-        # Cap RK45 max_step by forcing grid spacing (never skip piecewise-linear
-        # kinks) and by 0.5*tau_char for stiff small-holdup/high-UA regimes.
-        max_forcing_dt = float(np.max(np.diff(time_s)))
-        max_step_rk45 = min(max_forcing_dt, max(0.05, 0.5 * tau_char))
-
-        def rhs_ivp(t_s: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
-            dy, _ = evaluate_rhs(t_s, y)
-            return dy
-
-        sol = solve_ivp(
-            rhs_ivp,
-            (float(time_s[0]), float(time_s[-1])),
-            y0,
-            method="RK45",
-            t_eval=time_s,
-            rtol=1.0e-7,
-            atol=1.0e-9,
-            max_step=max_step_rk45,
+    def validate_accepted_state(
+        y: NDArray[np.float64],
+        *,
+        skip_safe_cascade: bool = False,
+    ) -> tuple[bool, float, float]:
+        """Strictly validate an accepted trajectory point against ``PHYSICS_SPEC.md`` bounds."""
+        recovered = _recover_stage1_state(
+            float(y[_IDX_M_SALT_1]),
+            float(y[_IDX_H_1]),
+            m_1,
+            t_guess_box[0],
+            allow_trial_extrapolation=False,
         )
-        if not sol.success or sol.y.shape != (state_dim, num_steps):
-            any_infeasible = True
-            # Pad any partial output safely
-            n_avail = min(sol.y.shape[1], num_steps) if sol.y.ndim == 2 else 0
-            if n_avail > 0:
-                y_history[:, :n_avail] = sol.y[:, :n_avail]
-            if n_avail < num_steps:
-                last_col = y_history[:, n_avail - 1] if n_avail > 0 else y0
-                y_history[:, n_avail:] = last_col[:, np.newaxis]
-        else:
-            y_history[:, :] = sol.y
-    else:
-        # Stability-bounded fixed-order RK4 substepping (never clips state)
-        dt_sub_limit = min(max_substep_s, max(0.01, 0.20 * tau_char))
-        y_cur = y0.copy()
-        y_history[:, 0] = y_cur
+        if recovered is None:
+            return False, t_guess_box[0], s_sea
+        t_k_1, s_1 = recovered
+        t_guess_box[0] = t_k_1
 
-        for k in range(num_steps - 1):
-            t_a = float(time_s[k])
-            t_b = float(time_s[k + 1])
-            span = t_b - t_a
-            n_sub = max(1, math.ceil(span / dt_sub_limit))
-            h = span / float(n_sub)
-            for sub in range(n_sub):
-                t_sub = t_a + sub * h
-                k1, bad1 = evaluate_rhs(t_sub, y_cur)
-                if bad1:
-                    any_infeasible = True
+        # When T_K_1 is strictly in [278.15, 408.15] K, T_sea is in [278.15, 313.15] K,
+        # and s_1 <= 0.120 * (1 - R_w) guarantees s_N < s_1 / (1 - R_w) <= 0.120,
+        # all intermediate stages are mathematically bounded inside the correlation domain
+        # whenever the step's RHS evaluation already succeeded without infeasibility.
+        if skip_safe_cascade and s_1 <= s_1_guaranteed_safe_max:
+            return True, t_k_1, s_1
+
+        cas = solve_med_cascade(
+            t_k_1=t_k_1,
+            s_1=s_1,
+            n_stages=n_stages,
+            u_wall_w_m2_k=config.u_wall_w_m2_k,
+            a_wall_m2=config.a_wall_m2,
+            u_hull_w_m2_k=u_hull_eff,
+            a_hull_m2=config.a_hull_m2,
+            t_sea_k=t_sea,
+            s_sea=s_sea,
+            recovery_ratio=config.recovery_ratio,
+            compute_scaling=False,
+            warm_start=warm_box[0],
+            allow_trial_extrapolation=False,
+        )
+        if cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
+            return False, t_k_1, s_1
+        if cas.status is SolverStatusCode.OK:
+            warm_box[0] = (list(cas.t_k_stages), list(cas.s_stages_kg_kg))
+        return True, t_k_1, s_1
+
+    def is_exact_quiescent_interval(
+        k: int,
+        t_k_1: float,
+        s_1: float,
+    ) -> bool:
+        """Return True iff ``dy(t, y) == 0`` identically on ``[time_s[k], time_s[k + 1]]``."""
+        if (
+            float(diurnal_forcing.dni_w_m2[k]) > 0.0
+            or float(diurnal_forcing.dni_w_m2[k + 1]) > 0.0
+            or float(diurnal_forcing.dhi_w_m2[k]) > 0.0
+            or float(diurnal_forcing.dhi_w_m2[k + 1]) > 0.0
+        ):
+            return False
+        if t_k_1 > t_amb:
+            return False
+        return (t_k_1 - bpe_sw(t_k_1, s_1)) <= t_sea
+
+    y_history = np.zeros((state_dim, num_steps), dtype=_F8_LE)
+    fault_from_idx: int | None = None
+
+    ok0, t_cur, s_cur = validate_accepted_state(y0)
+    y_history[:, 0] = y0
+    if not ok0:
+        fault_from_idx = 0
+        y_history[:, :] = y0[:, np.newaxis]
+    else:
+        y_cur = y0.copy()
+
+        if integrator == "rk45":
+            rk45_cap = min(max_substep_s, max(0.05, 0.5 * tau_char))
+
+            def rhs_rk45(t_s: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
+                dy, overflow = evaluate_rhs_trial(t_s, y)
+                if overflow:
+                    raise _TrialStageOverflowError
+                return dy
+
+            prev_h: float | None = None
+            for k in range(num_steps - 1):
+                if is_exact_quiescent_interval(k, t_cur, s_cur):
+                    y_history[:, k + 1] = y_cur
+                    continue
+
+                t_a = float(time_s[k])
+                t_b = float(time_s[k + 1])
+                span = t_b - t_a
+                seg_max_step = min(span, rk45_cap)
+                first_step = (
+                    min(seg_max_step, prev_h)
+                    if prev_h is not None and prev_h > 0.0
+                    else None
+                )
+
+                try:
+                    stepper = RK45(
+                        rhs_rk45,
+                        t_a,
+                        y_cur,
+                        t_b,
+                        max_step=seg_max_step,
+                        rtol=1.0e-7,
+                        atol=1.0e-9,
+                        first_step=first_step,
+                    )
+                except _TrialStageOverflowError:
+                    fault_from_idx = k + 1
+                    y_history[:, k + 1 :] = y_cur[:, np.newaxis]
                     break
-                k2, bad2 = evaluate_rhs(t_sub + 0.5 * h, y_cur + 0.5 * h * k1)
-                k3, bad3 = evaluate_rhs(t_sub + 0.5 * h, y_cur + 0.5 * h * k2)
-                k4, bad4 = evaluate_rhs(t_sub + h, y_cur + h * k3)
-                if bad2 or bad3 or bad4:
-                    any_infeasible = True
+
+                interval_faulted = False
+                while stepper.status == "running":
+                    t_prev = float(stepper.t)
+                    t_prev_state = t_cur
+                    s_prev_state = s_cur
+                    try:
+                        stepper.step()
+                    except _TrialStageOverflowError:
+                        interval_faulted = True
+                        break
+                    if stepper.status == "failed":
+                        interval_faulted = True
+                        break
+
+                    t_next = float(stepper.t)
+                    y_next = np.asarray(stepper.y, dtype=_F8_LE)
+                    # RK45 is FSAL: rhs_rk45 already evaluated solve_med_cascade at (t_next, y_next)
+                    ok_end, t_end_s, s_end_s = validate_accepted_state(
+                        y_next, skip_safe_cascade=True
+                    )
+                    if not ok_end:
+                        interval_faulted = True
+                        break
+
+                    # Always validate dense-output midpoint; scan finer interior
+                    # points when trajectory approaches a domain boundary.
+                    dense = stepper.dense_output()
+                    y_mid = np.asarray(dense(0.5 * (t_prev + t_next)), dtype=_F8_LE)
+                    ok_mid, t_mid_s, s_mid_s = validate_accepted_state(
+                        y_mid, skip_safe_cascade=True
+                    )
+                    if not ok_mid:
+                        interval_faulted = True
+                        break
+
+                    if (
+                        _near_domain_boundary(t_prev_state, s_prev_state)
+                        or _near_domain_boundary(t_mid_s, s_mid_s)
+                        or _near_domain_boundary(t_end_s, s_end_s)
+                    ):
+                        for frac in (
+                            0.0625,
+                            0.125,
+                            0.1875,
+                            0.25,
+                            0.3125,
+                            0.375,
+                            0.4375,
+                            0.5625,
+                            0.625,
+                            0.6875,
+                            0.75,
+                            0.8125,
+                            0.875,
+                            0.9375,
+                        ):
+                            y_in = np.asarray(
+                                dense(t_prev + frac * (t_next - t_prev)), dtype=_F8_LE
+                            )
+                            ok_in, _, _ = validate_accepted_state(y_in)
+                            if not ok_in:
+                                interval_faulted = True
+                                break
+                        if interval_faulted:
+                            break
+
+                    y_cur = y_next
+                    t_cur = t_end_s
+                    s_cur = s_end_s
+                    prev_h = float(stepper.step_size)
+
+                if interval_faulted:
+                    fault_from_idx = k + 1
+                    y_history[:, k + 1 :] = y_cur[:, np.newaxis]
                     break
-                y_cur = y_cur + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-            y_history[:, k + 1] = y_cur
+
+                y_history[:, k + 1] = y_cur
+        else:
+            # Stability-bounded fixed-order RK4 substepping (never clips state)
+            dt_sub_limit = min(max_substep_s, max(0.01, 0.20 * tau_char))
+
+            for k in range(num_steps - 1):
+                if is_exact_quiescent_interval(k, t_cur, s_cur):
+                    y_history[:, k + 1] = y_cur
+                    continue
+
+                t_a = float(time_s[k])
+                t_b = float(time_s[k + 1])
+                span = t_b - t_a
+                n_sub = max(1, math.ceil(span / dt_sub_limit))
+                h_nom = span / float(n_sub)
+
+                interval_faulted = False
+                t_sub = t_a
+                remaining = span
+                while remaining > 1.0e-12:
+                    h = min(h_nom, remaining)
+                    step_done = False
+                    halvings = 0
+                    while not step_done:
+                        k1, bad1 = evaluate_rhs_trial(t_sub, y_cur)
+                        if bad1:
+                            interval_faulted = True
+                            break
+                        k2, bad2 = evaluate_rhs_trial(t_sub + 0.5 * h, y_cur + 0.5 * h * k1)
+                        k3, bad3 = evaluate_rhs_trial(t_sub + 0.5 * h, y_cur + 0.5 * h * k2)
+                        k4, bad4 = evaluate_rhs_trial(t_sub + h, y_cur + h * k3)
+                        if bad2 or bad3 or bad4:
+                            if halvings < 6:
+                                h *= 0.5
+                                halvings += 1
+                                continue
+                            interval_faulted = True
+                            break
+
+                        y_next = y_cur + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                        ok_next, t_next_s, s_next_s = validate_accepted_state(
+                            y_next, skip_safe_cascade=True
+                        )
+                        if not ok_next:
+                            interval_faulted = True
+                            break
+
+                        # Check cubic Hermite midpoint when approaching a domain boundary
+                        if _near_domain_boundary(t_cur, s_cur) or _near_domain_boundary(
+                            t_next_s, s_next_s
+                        ):
+                            y_mid = 0.5 * (y_cur + y_next) + (h / 8.0) * (k1 - k4)
+                            ok_mid, _, _ = validate_accepted_state(y_mid)
+                            if not ok_mid:
+                                interval_faulted = True
+                                break
+
+                        y_cur = y_next
+                        t_cur = t_next_s
+                        s_cur = s_next_s
+                        t_sub += h
+                        remaining = t_b - t_sub
+                        step_done = True
+
+                    if interval_faulted:
+                        break
+
+                if interval_faulted:
+                    fault_from_idx = k + 1
+                    y_history[:, k + 1 :] = y_cur[:, np.newaxis]
+                    break
+
+                y_history[:, k + 1] = y_cur
 
     # -----------------------------------------------------------------------
     # Post-process discrete output channels, per-stage tracking & snapshot
@@ -415,12 +675,6 @@ def solve_diurnal_med_python(
     cascade_snapshots: list[CascadeSolution | None] = [None] * num_steps
 
     for k in range(num_steps):
-        recovered = _recover_stage1_state(
-            float(y_history[_IDX_M_SALT_1, k]),
-            float(y_history[_IDX_H_1, k]),
-            m_1,
-            t_guess_post,
-        )
         dni_k = float(diurnal_forcing.dni_w_m2[k])
         dhi_k = float(diurnal_forcing.dhi_w_m2[k])
         zen_k = float(diurnal_forcing.solar_zenith_rad[k])
@@ -440,8 +694,18 @@ def solve_diurnal_med_python(
         )
         q_solar_arr[k] = q_solar_k
 
+        recovered = _recover_stage1_state(
+            float(y_history[_IDX_M_SALT_1, k]),
+            float(y_history[_IDX_H_1, k]),
+            m_1,
+            t_guess_post,
+            allow_trial_extrapolation=False,
+        )
+        is_faulted_step = fault_from_idx is not None and k >= fault_from_idx
+
         if recovered is None:
-            any_infeasible = True
+            if fault_from_idx is None:
+                fault_from_idx = k
             t_k_1_arr[k] = t_guess_post
             s_1_arr[k] = s_sea
             m_dot_d_tot_arr[k] = 0.0
@@ -472,20 +736,23 @@ def solve_diurnal_med_python(
             recovery_ratio=config.recovery_ratio,
         )
         cascade_snapshots[k] = cas
-        m_dot_d_tot_arr[k] = cas.m_dot_distillate_total_kg_s
-        q_hull_arr[k] = cas.q_hull_w
-        step_status_arr[k] = float(int(cas.status))
+        m_dot_d_tot_arr[k] = 0.0 if is_faulted_step else cas.m_dot_distillate_total_kg_s
+        q_hull_arr[k] = 0.0 if is_faulted_step else cas.q_hull_w
 
-        if cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
-            any_infeasible = True
+        if is_faulted_step or cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
+            if fault_from_idx is None:
+                fault_from_idx = k
+            step_status_arr[k] = float(int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED))
+        else:
+            step_status_arr[k] = float(int(cas.status))
 
-        # Track Stage-1 scaling margin across ALL steps; Stages 2..N across active steps
+        # Track Stage-1 scaling margin across ALL valid steps; Stages 2..N across active steps
         sc_1_margin = cas.scaling_stages[0].margin_k
         if sc_1_margin < stage_min_margin[0]:
             stage_min_margin[0] = sc_1_margin
         stage_ever_active[0] = True
 
-        if cas.status is SolverStatusCode.OK:
+        if not is_faulted_step and cas.status is SolverStatusCode.OK:
             for i in range(1, n_stages):
                 m_i = cas.scaling_stages[i].margin_k
                 if m_i < stage_min_margin[i]:
@@ -497,8 +764,8 @@ def solve_diurnal_med_python(
 
         min_margin_arr[k] = min(sc.margin_k for sc in cas.scaling_stages)
 
-    # Whole-run status precedence: -1 > 0 > 1
-    if any_infeasible or bool(np.any(step_status_arr == -1.0)):
+    # Whole-run status precedence: -1 > 0 > 1 (always consistent with step_status_arr)
+    if fault_from_idx is not None or bool(np.any(step_status_arr == -1.0)):
         overall_status = SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
     elif bool(np.any(step_status_arr == 0.0)):
         overall_status = SolverStatusCode.OK
@@ -532,7 +799,6 @@ def solve_diurnal_med_python(
     stage_profiles_list: list[StageProfileEntry] = []
     for i in range(n_stages):
         if not stage_ever_active[i]:
-            # Never activated during run: evaluate at peak snapshot (t_sea, s_sea for i>=1)
             t_snap = t_sea if i > 0 else float(t_k_1_arr[k_peak])
             s_snap = s_sea if i > 0 else float(s_1_arr[k_peak])
             stage_min_margin[i] = evaluate_stage_scaling(
