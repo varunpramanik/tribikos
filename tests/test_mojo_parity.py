@@ -911,10 +911,16 @@ def test_critic_b1_high_ua_boiling_onset_and_30_random_multistage_parity() -> No
         dhi_w_m2=np.zeros(21, dtype=_F8_LE),
         solar_zenith_rad=np.zeros(21, dtype=_F8_LE),
     )
+    r_py_rk45 = solve_diurnal_med_python(cfg_hi_ua, forcing=f_hi_ua)
     r_py_rk4 = solve_diurnal_med_python(cfg_hi_ua, forcing=f_hi_ua, integrator="rk4_substep")
     r_mj = solve_diurnal_med_mojo(cfg_hi_ua, forcing=f_hi_ua)
+    assert r_py_rk45.summary.solver_status_code is SolverStatusCode.OK
     assert r_mj.summary.solver_status_code is SolverStatusCode.OK
+    assert not bool(np.any(r_py_rk45.step_status_code == -1.0))
     assert not bool(np.any(r_mj.step_status_code == -1.0))
+    assert r_mj.summary.m_distillate_total_kg == pytest.approx(
+        r_py_rk45.summary.m_distillate_total_kg, rel=1.0e-5
+    )
     assert r_mj.summary.m_distillate_total_kg == pytest.approx(
         r_py_rk4.summary.m_distillate_total_kg, rel=1.0e-5
     )
