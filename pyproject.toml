@@ -54,3 +54,7 @@ no_implicit_optional = true
 strict_equality = true
 mypy_path = "src"
 packages = ["tribikos"]
+
+[[tool.mypy.overrides]]
+module = ["iapws", "iapws.*"]
+ignore_missing_imports = true

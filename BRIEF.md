@@ -93,10 +93,10 @@ Enforce these mandatory Step 0 checks and runtime guardrails:
    - Presence of `x86-64-v3` flags (`avx`, `avx2`, `fma`, `bmi1`, `bmi2`).
    - Exact physical core count ($P \in \{2, 4\}$) and total RAM ($8\text{ GiB}$ vs. $16\text{ GiB}$).
 2. **SIMD & Compiler Targeting:**
-   - Compile Mojo shared libraries with `--target-cpu native` (or `--target-cpu skylake`), targeting **4-wide `Float64` (256-bit AVX2)** SIMD vectors. **Do not emit or assume 512-bit `AVX-512` instructions.**
+   - Compile Mojo shared libraries with `--target-cpu skylake` (as enforced by `make build-mojo`, since Mojo 1.3.0 rejects `--target-cpu native`), targeting **4-wide `Float64` (256-bit AVX2)** SIMD vectors. **Do not emit or assume 512-bit `AVX-512` instructions.**
 3. **Thermal & Memory Throttling Protection:**
    - **Serialize Heavy Compiles:** Do not run `mojo build`, `npm run build` (`vite`/`tsc`), and parallel `pytest` workers simultaneously. Execute heavy compilation steps sequentially so RAM stays comfortably below swap thresholds on 8–16 GB systems.
-   - **Cap Thread Pools to Physical Cores:** Configure Mojo `parallelize` worker counts to physical core count $P$ (2 or 4) rather than oversubscribing hyperthreads during sustained sweeps, keeping chassis temperatures stable and latency predictable.
+   - **Cap Thread Pools to Physical Cores:** Cap the Mojo sweep worker pool (a 2-worker POSIX `pthread` pool, since standalone Mojo 1.3.0 moved `parallelize` to `max`) to physical core count $P$ (2 on the target Kaby Lake host) rather than oversubscribing hyperthreads during sustained sweeps, keeping chassis temperatures stable and latency predictable.
    - **Bound Node Memory:** Set `NODE_OPTIONS="--max-old-space-size=2048"` in frontend build/dev scripts.
 
 ---
@@ -147,7 +147,7 @@ Enforce these mandatory Step 0 checks and runtime guardrails:
 
 All milestone merges from M2 onward require passing `pytest` suites (M2 enforces Python V&V in `tests/test_physics_vv.py`; M2.5 onward adds Python ↔ Mojo parity in `tests/test_mojo_parity.py`) covering:
 1. **Mass & Salt Conservation:** $\dot{m}_{\text{feed}} = \dot{m}_{\text{distillate}} + \dot{m}_{\text{brine}}$ and $\dot{m}_{\text{feed}} s_{\text{feed}} - \dot{m}_{\text{brine},N} s_N = \frac{d(M_1 s_1)}{dt}$ (reducing to $\dot{m}_{\text{feed}} s_{\text{feed}} = \dot{m}_{\text{brine}} s_{\text{brine}}$ at steady state and across quasi-steady stages $2 \dots N$) within relative tolerance $10^{-6}$ both per active stage evaluation and integrated over 24 hours.
-2. **First-Law Energy Balance:** Absorbed solar energy plus incoming feed seawater enthalpy ($\dot{Q}_{\text{solar}} + \dot{m}_{\text{feed}} h_{\text{feed}}$) equals sensible brine outflow + liquid distillate enthalpy outflow + receiver losses + submerged hull heat rejection + stored Stage-1 thermal energy change $\Delta H_1$ within $10^{-5}$.
+2. **First-Law Energy Balance:** Over a 24-hour integration window, integrated absorbed solar energy plus incoming feed seawater enthalpy ($\int_0^T [\dot{Q}_{\text{solar}} + \dot{m}_{\text{feed}} h_{\text{feed}}]\,dt$) equals integrated sensible brine enthalpy outflow + liquid distillate enthalpy outflow + receiver thermal losses + submerged hull heat rejection + stored Stage-1 internal enthalpy change $\Delta H_1$ within $10^{-5}$ (and instantaneously, $\dot{Q}_{\text{solar}} + \dot{m}_{\text{feed}} h_{\text{feed}}$ equals the instantaneous outflow and thermal loss rates plus $dH_1/dt$).
 3. **Latent-Heat Ceiling Sanity Check:** For $N = 1$ stage under steady $1,000\text{ W/m}^2$ input, distillate rate stays strictly below the theoretical single-stage thermodynamic limit ($\approx 1.59\text{ kg/hr/m}^2$ from $25^\circ\text{C}$ feed).
 4. **Second-Law Monotonicity & BPE Choking:** Confirm strict temperature ordering $T_1 > T_2 > \dots > T_N > T_{\text{sea}}$ during active distillation steps (dormant initial/night states allow $T_1 \ge T_{\text{sea}}$ with zero vapor flow), and verify that over-stacking stages (e.g., $N = 12$) under low concentration / low $T_1$ causes cumulative $\sum \text{BPE}_i$ to consume available $\Delta T$ and stall marginal gain.
 5. **Python ↔ Mojo Scientific Parity:** Assert `tribikos_kernels.so` agrees with the Python/SciPy reference oracle within relative tolerance $10^{-5}$ across preset test cases, recording wall-clock speedup on the Kaby Lake CPU.
