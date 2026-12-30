@@ -10,7 +10,8 @@ Python ↔ Mojo FFI buffers operate strictly in **base SI units**:
 - Energy / enthalpy: ``J`` (specific enthalpy in ``J/kg``, reference ``h_sw(273.15 K, s) = 0``)
 - Mass flow rate: ``kg/s``
 - Salinity (mass fraction): ``kg_salt/kg_sw`` (valid domain ``[0.0, 0.120] kg/kg``)
-- Specific heat capacity: ``J/(kg*K)`` (valid domain ``[3550, 4220] J/(kg*K)``)
+- Specific heat capacity: ``J/(kg*K)`` (valid domain ``[3550, 4280] J/(kg*K)``;
+  min ``3599.39`` at ``278.15 K, s=0.120``, max ``4275.67`` at ``408.15 K, s=0.0``)
 
 Unit conversions to ``°C``, ``g/kg``, or liters (``L``, ``L/(m^2*day)``) via
 ``RHO_DISTILLATE_REF_KG_M3`` are strictly restricted to empirical correlation

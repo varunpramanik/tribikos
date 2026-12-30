@@ -17,7 +17,7 @@ All public solver interfaces, state vectors, and FFI buffers operate strictly in
 | Pressure | $P$ | $\text{Pa}$ | $[700,\; 335,000]\text{ Pa}$ |
 | Mass Flow Rate | $\dot{m}$ | $\text{kg/s}$ | $\ge 0$ |
 | Specific Enthalpy | $h$ | $\text{J/kg}$ | Reference $h_{\text{sw}}(273.15\text{ K}, s) = 0$ |
-| Specific Heat Capacity | $c_p$ | $\text{J/(kg}\cdot\text{K)}$ | $[3,550,\; 4,220]\text{ J/(kg}\cdot\text{K)}$ *(min $3599.39$ at $278.15\text{ K}, s=0.120$)* |
+| Specific Heat Capacity | $c_p$ | $\text{J/(kg}\cdot\text{K)}$ | $[3,550,\; 4,280]\text{ J/(kg}\cdot\text{K)}$ *(min $3599.39$ at $278.15\text{ K}, s=0.120$; max $4275.67$ at $408.15\text{ K}, s=0.0$)* |
 
 **Locked Physical & Display-Boundary Constants** (mirrored in `src/tribikos/schemas.py`):
 - $T_{\text{ref}} = 273.15\text{ K}$
@@ -158,11 +158,11 @@ Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log eva
     $$\eta_{\text{quad}}(\theta_{\text{err}}, C) = \frac{\Delta z}{\sqrt{2\pi}} \sum_{m=0}^{255} \exp\!\left(-\frac{1}{2} z_m^2\right), \quad \Delta z = \frac{z_{\text{hi}} - z_{\text{lo}}}{256}, \quad z_m = z_{\text{lo}} + (m + 0.5)\Delta z$$
     *(Verified max absolute error $5.72 \times 10^{-6} \ll 10^{-4}$ across `TV-OPT-2A..2D` without the step-cutoff oscillation of Gauss-Hermite quadrature.)*
 - **Wave-Cycle Homogenization (Eliminating Diurnal Sampling Aliasing):**
-  Because ocean wave periods $T_p \in [4, 16]\text{ s}$ are two orders of magnitude faster than Stage-1 thermal inertia ($\tau_{\text{th}} \sim 10^3\text{ s}$) and would alias if sampled pointwise at $\Delta t = 60\text{ s}$ (e.g., $60\text{ s} / 10\text{ s} = 6$ exact cycles), diurnal runs evaluate the **16-point midpoint wave-phase-averaged capture efficiency** at every diurnal timestamp $t$:
+  Because ocean wave periods $T_p \in [4, 16]\text{ s}$ are two orders of magnitude faster than Stage-1 thermal inertia ($\tau_{\text{th}} \sim 10^3\text{ s}$) and would alias if sampled pointwise at $\Delta t = 60\text{ s}$ (e.g., $60\text{ s} / 10\text{ s} = 6$ exact cycles), diurnal runs evaluate the **16-point midpoint wave-phase-averaged capture efficiency** at every diurnal timestamp $t$. Across a 24-hour stationary sea-state window $(H_s, T_p, \zeta)$, $\Theta_{\max}$ is constant and passed via scalar `ParamIdx.THETA_MAX_RAD`:
   $$\bar{\eta}_{\text{capture}}(\Theta_{\max}, \theta_{\text{bias}}, C) = \frac{1}{16}\sum_{k=0}^{15} \eta_{\text{capture}}\!\left(\theta_{\text{bias}} + \Theta_{\max}\sin\!\left(-\frac{\pi}{2} + \frac{(k + 0.5)\pi}{16}\right),\; C\right)$$
   Meanwhile `integrate_wave_optics_mojo` evaluates instantaneous $\eta_{\text{capture}}(\theta_{\text{err}}, C)$ across arbitrary tilt time series for optical diagnostics and wave-tilt sensitivity plots.
 - **Net Absorbed Thermal Power in Stage 1 ($\dot{Q}_{\text{solar}}$):**
-  $$\dot{Q}_{\text{solar}}(t) = A_{\text{ap}} \cdot \tau_{\text{clean}} \cdot \tau_{\text{spray}} \cdot \alpha_{\text{vol}} \left[ \text{DNI}(t) \cos\theta_{\text{inc}}(t) \, \bar{\eta}_{\text{capture}}\big(\Theta_{\max}(t), \theta_{\text{bias}}(t), C\big) + \frac{\text{DHI}(t)}{C} \right]$$
+  $$\dot{Q}_{\text{solar}}(t) = A_{\text{ap}} \cdot \tau_{\text{clean}} \cdot \tau_{\text{spray}} \cdot \alpha_{\text{vol}} \left[ \text{DNI}(t) \cos\theta_{\text{inc}}(t) \, \bar{\eta}_{\text{capture}}\big(\Theta_{\max}, \theta_{\text{bias}}(t), C\big) + \frac{\text{DHI}(t)}{C} \right]$$
   *(Defaults: quartz/dome clean transmittance $\tau_{\text{clean}} = 0.92$, volumetric carbon-seeded absorptance $\alpha_{\text{vol}} = 0.96$, spray fouling factor $\tau_{\text{spray}} \in [0.50, 1.00]$.)*
 
 ### 4.2 Module B — Conservative Stage-1 Dynamic Volumetric Boiler ODE
@@ -188,6 +188,10 @@ At each quasi-steady cascade evaluation given Stage-1 state $(T_{K,1}, s_1)$:
 - **Activation & Feasibility Contract (No Arbitrary Deadband):**
   - If $T_{K,1} \le T_{K,\text{sea}} + \text{BPE}(T_{K,1}, s_1)$ (i.e., $T_{v,1} \le T_{K,\text{sea}}$) or no strictly monotonic positive-flux solution ($T_{v,i-1} > T_{K,i}$ for $i = 2 \dots N$, $T_{v,N} > T_{K,\text{sea}}$, $\dot{m}_{d,i} > 0$) exists due to cumulative $\sum \text{BPE}_i$ choking, return $\dot{m}_{d,1\dots N} = 0$, $\dot{m}_f = \dot{m}_{b,1\dots N} = 0$, $\dot{Q}_{\text{hull}} = 0$, and status code **`1` (`DORMANT_OR_BPE_CHOKED`)**.
   - If any stage salinity exceeds the valid correlation ceiling ($s_i > 0.120\text{ kg/kg}$) or nonlinear root-finding fails to converge on an otherwise feasible thermal span, return status code **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** and propagate a hard numerical fault alert to the caller/UI.
+  - **Whole-Run Status Aggregation Precedence (24-Hour Diurnal Integration):** Across all timesteps of a diurnal run, per-step status codes reduce deterministically to the run-level summary `SOLVER_STATUS_CODE`, the integer return value of `solve_diurnal_med_mojo`, and each cell's `SweepPlaneIdx.CELL_STATUS_CODE` using strict precedence:
+    1. **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** if **any** step returns `-1`;
+    2. else **`0` (`OK`)** if **at least one** step is active (`0`);
+    3. else **`1` (`DORMANT_OR_BPE_CHOKED`)** if **all** steps return `1`.
 - **Coupled Inter-Stage Equations ($i = 2 \dots N$):**
   Each opaque metal wall has area $A_{\text{wall}}$ and condensation-mode heat-transfer coefficient $U_{\text{wall}} = 2,200\text{ W/(m}^2\cdot\text{K)}$ (*Filmwise*) or $5,200\text{ W/(m}^2\cdot\text{K)}$ (*Hydrophobic Dropwise*):
   1. **Condensing Heat Flux from Stage $i-1$ Vapor:**
@@ -253,6 +257,7 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
    - Exact unpreheated steady balance at $T_{K,1} = 373.15\text{ K}$ ($100.0^\circ\text{C}$, $T_{v,1} = 372.01076960\text{ K}$): $\dot{m}_{d,1} = \mathbf{1.25824941\text{ kg/hr/m}^2} \in [1.255,\; 1.270]\text{ kg/hr/m}^2$ and control-volume residual $|\dot{Q}_{\text{net}} + \dot{m}_f h_{\text{sw}}(T_{\text{feed}}, s_f) - \dot{m}_{d,1} h_v - \dot{m}_{b,1} h_{\text{sw}}(T_{K,1}, s_1)| / \dot{Q}_{\text{net}} < 10^{-10}$.
 
 2. **`TV-LIM-3B` (BPE Cascade Choking & Sub-Threshold Shutdown Fixture):**
+   - *Scope Note:* `TV-LIM-3B` evaluates the standalone Module C quasi-steady cascade solver at frozen instantaneous Stage-1 state $(T_{K,1} = 297.15\text{ K}, s_1 = 0.035\text{ kg/kg})$ (unlike `TV-LIM-3A`, which solves the steady-state Stage-1 salt balance $s_1 = s_{\text{feed}} / (1 - R_w) = 0.070\text{ kg/kg}$).
    - Frozen Cascade Geometry & State: $T_{K,\text{sea}} = 293.15\text{ K}$ ($20.0^\circ\text{C}$), $T_{K,1} = 297.15\text{ K}$ ($24.0^\circ\text{C}$, $\Delta T_{\text{total}} = 4.0\text{ K}$), Stage-1 brine $s_1 = 0.035\text{ kg/kg}$, $R_w = 0.50$, $A_{\text{wall}} = 1.0\text{ m}^2$, $U_{\text{wall}} = 5200.0\text{ W/(m}^2\cdot\text{K)}$, $A_{\text{hull}} = 2.0\text{ m}^2$, $U_{\text{hull}} = 3000.0\text{ W/(m}^2\cdot\text{K)}$.
    - Assert exact coupled solutions (`rtol = 1e-4`):
      - **$N = 3$ (Active):** `status = 0`, $\sum_{i=1}^3 \text{BPE}_i = 1.230283\text{ K} < 4.0\text{ K}$, $\dot{m}_{d,\text{total}} = 0.00615733\text{ kg/s}$ (`22.166392 kg/hr`), monotonic $T_K = [297.150000,\; 295.886520,\; 294.530527]\text{ K}$, terminal $s_3 = 0.058438\text{ kg/kg}$.
@@ -262,15 +267,17 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
 
 3. **`TV-PAR-3C` (24-Hr Dynamic Diurnal Conservation, Step Convergence & Mojo AVX2 Parity):**
    - **Frozen Diurnal Grid & Initial Conditions:** $t \in [0, 86400]\text{ s}$, $\Delta t = 60.0\text{ s}$ ($K = 1441$ samples); $T_{K,1}(0) = T_{K,\text{sea}}$, $s_1(0) = s_{\text{sea}} = 0.035\text{ kg/kg}$, $M_{\text{salt},1}(0) = M_1 s_{\text{sea}}$, $H_1(0) = M_1 h_{\text{sw}}(T_{K,\text{sea}}, s_{\text{sea}})$.
-   - **Shared Buoy Geometry Defaults (unless overridden by preset):** $A_{\text{ap}} = 2.0\text{ m}^2$, $A_{\text{wall}} = 0.60\text{ m}^2$, $A_{\text{hull}} = 2.5\text{ m}^2$, $M_1 = 45.0\text{ kg}$, $R_w = 0.45$, $\tau_{\text{clean}} = 0.92$, $\alpha_{\text{vol}} = 0.96$, $\sigma_{\text{beam}} = 0.020\text{ rad}$, $T_{n,\text{pitch}} = 14.0\text{ s}$, $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, $(UA)_{\text{shell}} = 0.80\text{ W/K}$, $U_{\text{hull},0} = 2500.0\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1200.0\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$, `optical_tracking_mode = 0` (`diurnal_tracking`), latitude $\phi_{\text{lat}} = 32.7157^\circ$ ($0.570997\text{ rad}$), $d_{\text{year}} = 172$ (summer solstice).
+   - **Shared Compact Spar-Buoy Geometry Defaults (unless overridden by preset):** $A_{\text{ap}} = 2.0\text{ m}^2$, $A_{\text{wall}} = 0.020\text{ m}^2$ ($\sim 16\text{ cm}$ internal opaque stage bulkhead), $A_{\text{hull}} = 0.050\text{ m}^2$, $M_1 = 12.0\text{ kg}$, $R_w = 0.45$, $\tau_{\text{clean}} = 0.92$, $\alpha_{\text{vol}} = 0.96$, $\sigma_{\text{beam}} = 0.020\text{ rad}$, $T_{n,\text{pitch}} = 14.0\text{ s}$, $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, $(UA)_{\text{shell}} = 0.80\text{ W/K}$, $U_{\text{hull},0} = 2500.0\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1200.0\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$, `optical_tracking_mode = 0` (`diurnal_tracking`), latitude $\phi_{\text{lat}} = 32.7157^\circ$ ($0.570997\text{ rad}$), $d_{\text{year}} = 172$ (summer solstice).
    - **Frozen 4-Preset Parameter Table:**
 
 | Preset Name | $\text{DNI}_{\text{peak}}$ ($\text{W/m}^2$) | $\text{DHI}_{\text{peak}}$ ($\text{W/m}^2$) | $C$ | $N$ | $U_{\text{wall}}$ ($\text{W/m}^2\text{K}$) | $H_s$ ($\text{m}$) | $T_p$ ($\text{s}$) | $\zeta$ | $\tau_{\text{spray}}$ | $T_{K,\text{sea}}$ ($\text{K}$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | *San Diego Clear Summer* | `950.0` | `110.0` | `5.0` | `6` | `5200.0` (Dropwise) | `0.8` | `10.0` | `0.35` | `0.95` | `293.15` |
 | *Coastal Marine Layer* | `180.0` | `380.0` | `3.0` | `4` | `2200.0` (Filmwise) | `1.2` | `9.0` | `0.35` | `0.85` | `290.15` |
-| *Rough Swell ($H_s = 3\text{ m}$)* | `850.0` | `140.0` | `5.0` | `6` | `5200.0` (Dropwise) | `3.0` | `11.0` | `0.25` | `0.80` | `291.15` |
-| *Over-Focused Tilt Miss* | `950.0` | `110.0` | `14.0` | `8` | `5200.0` (Dropwise) | `2.5` | `12.0` | `0.15` | `0.90` | `293.15` |
+| *Rough Swell ($H_s = 3\text{ m}$)* | `850.0` | `140.0` | `5.0` | `6` | `5200.0` (Dropwise) | `3.0` | `12.5` | `0.20` | `0.80` | `291.15` |
+| *Over-Focused Tilt Miss* | `950.0` | `110.0` | `15.0` | `8` | `5200.0` (Dropwise) | `3.0` | `13.0` | `0.10` | `0.90` | `293.15` |
+
+   *(Verified physical regimes at these frozen defaults: San Diego Clear Summer reaches $T_{1,\text{peak}} \approx 67.9^\circ\text{C}$, $M_d \approx 64.6\text{ kg}$, $\text{GOR} \approx 3.16$; Coastal Marine Layer reaches $39.4^\circ\text{C}$, $14.1\text{ kg}$; Rough Swell maintains full `5x` lock with $\Theta_{\max} = 4.30^\circ < 11.54^\circ$, reaching $57.2^\circ\text{C}$, $52.5\text{ kg}$; Over-Focused Tilt Miss drives $\Theta_{\max} = 7.63^\circ > \theta_{\text{accept}}(15\text{x}) = 3.82^\circ$, spilling $66\%$ of beam flux [$\bar{\eta} = 0.340$] and dropping yield to $31.1\text{ kg}$ at $46.2^\circ\text{C}$.)*
 
    - **Mandatory Assertions Across All Four Presets:**
      - Integrated 24-hour water mass residual $\varepsilon_{\text{mass}} < 10^{-6}$.

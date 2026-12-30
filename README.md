@@ -13,7 +13,7 @@ Tribikos is an open-source, physically grounded 1D dynamic multi-physics simulat
 
 ## Architecture & Naming
 
-- **Hybrid Simulation Engine:** A pure-Python/SciPy/IAPWS-IF97 reference oracle paired with a compiled **Mojo 1.3+ AVX2 SIMD** kernel (`tribikos_kernels.so`) communicating across a zero-copy NumPy FFI boundary (`--target-cpu native`, 4-wide `Float64` AVX2 lanes, worker pools capped to physical cores).
+- **Hybrid Simulation Engine:** A pure-Python/SciPy/IAPWS-IF97 reference oracle paired with a compiled **Mojo 1.3+ AVX2 SIMD** kernel (`tribikos_kernels.so`) communicating across a zero-copy NumPy FFI boundary (`--target-cpu skylake`, 4-wide `Float64` AVX2 lanes, worker pools capped to physical cores).
 - **Parametric Engineering Workbench:** FastAPI backend serving a dark-mode React 18 + TypeScript + Vite + Tailwind CSS + Plotly.js interface with an interactive SVG spar-buoy cross-section, live engine switcher (`Mojo AVX2 (.so)` vs. `Python SciPy`), scenario presets, and real-time physical constraint telemetry.
 - **Package & CLI Naming:** The Python package, compiled Mojo shared library (`tribikos_kernels.so`), and future CLI entry point are strictly named **`tribikos`**. No shortened `trib` CLI alias is registered.
 

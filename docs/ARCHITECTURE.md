@@ -103,8 +103,11 @@ Verified locally against **`Mojo 1.3.0 (421b1046)`**, **`Python 3.14.4`**, and *
 - **Mandatory Caller & Kernel Buffer Preconditions (Validated on Entry):**
   1. **Dtype & Endianness:** Native little-endian IEEE-754 `np.dtype('<f8')` (`float64`), C-contiguous, `ndim == 1`.
   2. **Writability & Non-Aliasing:** Output buffers MUST be writable (`out.flags.writeable == True`) and have disjoint backing memory from every input buffer (`out_ptr != in_ptr`, non-overlapping spans).
-  3. **Exact Length Guards:** Forcing arrays MUST share equal length `K >= 2`; `len(params_f64) == 20`; `len(out_telemetry_f64) == 8 * K + 12`; `len(forcing_f64) == 4 * K`; `len(out_grid_f64) == 5 * len(stages_f64) * len(conc_f64)`.
-  4. **Stage Integer Validation:** Every `N_stages` entry (in `params_f64[2]` and `stages_f64[:]`) MUST satisfy `|N - round(N)| < 1e-9` and `1 <= round(N) <= 12`, raising a Python `ValueError` otherwise.
+  3. **Exact Length & Scalar Entry Guards:**
+     - `solve_diurnal_med_mojo`: `len(params_f64) == 20`; all 4 forcing arrays share equal length `K >= 2`; `len(out_telemetry_f64) == 8 * K + 12`.
+     - `sweep_tradespace_2d_mojo`: `len(params_f64) == 20`; `len(forcing_f64) % 4 == 0` and `len(forcing_f64) >= 8` (yielding `K = len(forcing_f64) // 4 >= 2`); `len(stages_f64) >= 1`; `len(conc_f64) >= 1`; `len(out_grid_f64) == 5 * len(stages_f64) * len(conc_f64)`.
+     - `integrate_wave_optics_mojo`: `len(out_eta_f64) == len(off_axis_rad)`; `conc_ratio` in `[1.0, 15.0]`; `sigma_beam_rad > 0.0`.
+  4. **Integer-Encoded Parameter Validation:** Every `N_stages` entry (in `params_f64[ParamIdx.N_STAGES]` and `stages_f64[:]`) MUST satisfy `|N - round(N)| < 1e-9` and `1 <= round(N) <= 12`; `params_f64[ParamIdx.OPTICAL_TRACKING_MODE]` MUST satisfy `|m - round(m)| < 1e-9` and `round(m) in {0, 1}`, raising a Python `ValueError` otherwise.
   5. **Lifetime Pinning:** All owning `PythonObject` NumPy handles stay alive in Mojo stack scope until `pthread_join` completes on every worker thread.
 
 ```mojo
@@ -137,9 +140,9 @@ All index constants below are frozen in `src/tribikos/schemas.py` (`IntEnum`s) a
 | `1` | `CONCENTRATION_RATIO` | dimensionless | $[1.0, 15.0]$ |
 | `2` | `N_STAGES` | integer-valued `float64` | $N \in \{1..12\}$, $|N - \operatorname{round}(N)| < 10^{-9}$ |
 | `3` | `U_WALL_W_M2_K` | $\text{W/(m}^2\cdot\text{K)}$ | $[500.0, 10000.0]$ (`2200` filmwise / `5200` dropwise) |
-| `4` | `A_WALL_M2` | $\text{m}^2$ | $[0.05, 20.0]$ per stage |
+| `4` | `A_WALL_M2` | $\text{m}^2$ | $[0.005, 20.0]$ per stage (default compact spar: `0.020`) |
 | `5` | `U_HULL_W_M2_K` | $\text{W/(m}^2\cdot\text{K)}$ | $[500.0, 12000.0]$ (wave-assisted effective $U_{\text{hull}}$) |
-| `6` | `A_HULL_M2` | $\text{m}^2$ | $[0.10, 40.0]$ |
+| `6` | `A_HULL_M2` | $\text{m}^2$ | $[0.010, 40.0]$ (default compact spar: `0.050`) |
 | `7` | `T_SEA_K` | $\text{K}$ | $[278.15, 313.15]$ |
 | `8` | `S_SEA_KG_KG` | $\text{kg}_{\text{salt}}/\text{kg}_{\text{sw}}$ | $[0.0, 0.060]$ (default `0.035`) |
 | `9` | `T_AMB_K` | $\text{K}$ | $[273.15, 323.15]$ |
@@ -151,8 +154,8 @@ All index constants below are frozen in `src/tribikos/schemas.py` (`IntEnum`s) a
 | `15` | `TAU_SPRAY` | dimensionless | $[0.50, 1.0]$ |
 | `16` | `ALPHA_VOL` | dimensionless | $(0.0, 1.0]$ (default `0.96`) |
 | `17` | `SIGMA_BEAM_RAD` | $\text{rad}$ | $(0.0, 0.25]$ (default `0.020`) |
-| `18` | `THETA_MAX_RAD` | $\text{rad}$ | $[0.0, 0.785]$ (wave-pitch amplitude $\Theta_{\max}$) |
-| `19` | `OPTICAL_TRACKING_MODE` | integer-valued `float64` | `0` = `DIURNAL_TRACKING`, `1` = `FIXED_ZENITH` |
+| `18` | `THETA_MAX_RAD` | $\text{rad}$ | $[0.0, 0.785]$ (constant wave-pitch amplitude $\Theta_{\max}$ across stationary 24-hr sea-state window) |
+| `19` | `OPTICAL_TRACKING_MODE` | integer-valued `float64` | `0` = `DIURNAL_TRACKING`, `1` = `FIXED_ZENITH` (`|m - round(m)| < 1e-9`) |
 
 #### B. Kernel Entry Points (Each $\le 6$ `PythonObject` Arguments)
 
@@ -163,11 +166,12 @@ All index constants below are frozen in `src/tribikos/schemas.py` (`IntEnum`s) a
        - `0: T_K_1` (`K`), `1: S_1_KG_KG` (`kg/kg`), `2: M_DOT_DISTILLATE_TOTAL_KG_S` (`kg/s`), `3: Q_SOLAR_W` (`W`), `4: Q_LOSS_1_W` (`W`), `5: Q_HULL_W` (`W`), `6: MIN_SCALING_MARGIN_K` (`K`), `7: STEP_STATUS_CODE` (`-1 / 0 / 1`).
      - `out_telemetry_f64[8 * K + s]` for `s` in `SummaryIdx` (`0..11`):
        - `0: M_DISTILLATE_TOTAL_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: S_MAX_KG_KG` (`kg/kg`), `4: MIN_SCALING_MARGIN_K` (`K`), `5: Q_SOLAR_TOTAL_J` (`J`), `6: Q_HULL_TOTAL_J` (`J`), `7: RESIDUAL_WATER_MASS`, `8: RESIDUAL_SALT_MASS`, `9: RESIDUAL_ENERGY`, `10: SOLVER_STATUS_CODE`, `11: FFI_ABI_VERSION_ECHO` (`1.0`).
-   - Returns Python `int` matching `SolverStatusCode` (`0` = `OK`, `1` = `DORMANT_OR_BPE_CHOKED`, `-1` = `INFEASIBLE_OR_NONCONVERGED`).
+   - **Whole-Run Status Aggregation Precedence:** Per-step `STEP_STATUS_CODE` reduces to `SummaryIdx.SOLVER_STATUS_CODE` and the returned Python `int` as: **`-1`** (`INFEASIBLE_OR_NONCONVERGED`) if *any* step returned `-1`; else **`0`** (`OK`) if *at least one* step was active (`0`); else **`1`** (`DORMANT_OR_BPE_CHOKED`) if *all* steps returned `1`.
 
 2. **`sweep_tradespace_2d_mojo(params_f64, stages_f64, conc_f64, forcing_f64, out_grid_f64, num_workers) -> PythonObject`** *(6 args)*
    - Evaluates all `n_stages * n_conc` operating points (180–400 full diurnal runs) in one FFI call across `clamp(num_workers, 1, num_physical_cores())` POSIX worker threads.
-   - `forcing_f64`: flat concatenated forcing buffer `[time_s | dni_w_m2 | dhi_w_m2 | solar_zenith_rad]` of length `4 * K`.
+   - Each sweep cell `(i, j)` (`0 <= i < n_stages`, `0 <= j < n_conc`) copies `params_f64` with `params[ParamIdx.N_STAGES] = stages_f64[i]` and `params[ParamIdx.CONCENTRATION_RATIO] = conc_f64[j]`, runs the diurnal solver, applies the same whole-run status precedence to `CELL_STATUS_CODE`, and writes each metric plane at flat C-order offset `((plane * n_stages) + i) * n_conc + j`.
+   - `forcing_f64`: flat concatenated forcing buffer `[time_s | dni_w_m2 | dhi_w_m2 | solar_zenith_rad]` of length `4 * K` (`len(forcing_f64) % 4 == 0`, `len(forcing_f64) >= 8`).
    - `out_grid_f64`: flat buffer of length `5 * n_stages * n_conc`, reshaped by Python after return to `(5, n_stages, n_conc)` along `SweepPlaneIdx`:
      - `0: M_DISTILLATE_KG` (`kg`), `1: GOR`, `2: T_K_1_PEAK` (`K`), `3: MIN_SCALING_MARGIN_K` (`K`), `4: CELL_STATUS_CODE` (`-1 / 0 / 1`).
    - Returns Python `int` count of evaluated grid cells (`n_stages * n_conc`).
