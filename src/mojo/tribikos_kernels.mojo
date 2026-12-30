@@ -1627,7 +1627,7 @@ def solve_med_cascade_inplace(
             if dsi > max_ds_err:
                 max_ds_err = dsi
 
-        if max_dt_err < 1.0e-9 and max_ds_err < 1.0e-10:
+        if max_dt_err < 1.0e-11 and max_ds_err < 1.0e-12:
             for i in range(1, n_stages):
                 t_k[i] = t_new[i]
                 s[i] = s_new[i]
@@ -1681,17 +1681,59 @@ def solve_med_cascade_inplace(
         _fill_dormant_cascade(res, n_stages, t_k_1, s_1_eval, t_sea_k, s_sea)
         return
 
-    # 5. Validate converged fixed-point profile or fall back to 1-D bracketed shooting
+    # 5. Recompute final profile & verify full physical closure before accepting
+    # fixed-point result; hand off cleanly to 1-D bracketed shooting if any check fails.
     if fp_ok:
-        for i in range(n_stages):
-            if x_cur[i] <= 0.0 or y_cur[i] <= 0.0:
-                fp_ok = False
-                break
-            if i >= 1 and t_v_cur[i - 1] <= t_k[i]:
-                fp_ok = False
-                break
-        if t_v_cur[n_stages - 1] <= t_sea_k:
+        if not _compute_normalized_profile(
+            n_stages, t_k, s, recovery_ratio,
+            x_cur, y_cur, bpe_cur, t_v_cur, latent_cur,
+        ):
             fp_ok = False
+        else:
+            var sum_bpe_fin: Float64 = 0.0
+            var sum_r_fin: Float64 = 0.0
+            var sum_x_fin: Float64 = 0.0
+            for i in range(n_stages):
+                var xi = x_cur[i]
+                var yi = y_cur[i]
+                if xi <= 0.0 or yi <= 0.0 or not isfinite(xi) or not isfinite(yi):
+                    fp_ok = False
+                    break
+                if i >= 1 and t_v_cur[i - 1] <= t_k[i]:
+                    fp_ok = False
+                    break
+                sum_x_fin += xi
+                sum_bpe_fin += bpe_cur[i]
+                sum_r_fin += xi * latent_cur[i] * (
+                    inv_ua_wall if i < n_stages - 1 else inv_ua_hull
+                )
+            if fp_ok:
+                if (
+                    t_v_cur[n_stages - 1] <= t_sea_k
+                    or abs(sum_x_fin - recovery_ratio) > 1.0e-7
+                    or sum_r_fin <= 0.0
+                ):
+                    fp_ok = False
+                else:
+                    var dt_avail_fin = dt_total - sum_bpe_fin
+                    if dt_avail_fin <= 0.0:
+                        fp_ok = False
+                    else:
+                        m_dot_f = dt_avail_fin / sum_r_fin
+                        if not isfinite(m_dot_f) or m_dot_f <= 0.0:
+                            fp_ok = False
+            if fp_ok:
+                for i in range(1, n_stages):
+                    var q_w_i = m_dot_f * x_cur[i - 1] * latent_cur[i - 1]
+                    var q_w_cond = ua_wall * (t_v_cur[i - 1] - t_k[i])
+                    if abs(q_w_i - q_w_cond) > 1.0e-6 * max(q_w_i, 1.0):
+                        fp_ok = False
+                        break
+            if fp_ok:
+                var q_h = m_dot_f * x_cur[n_stages - 1] * latent_cur[n_stages - 1]
+                var q_h_cond = ua_hull * (t_v_cur[n_stages - 1] - t_sea_k)
+                if abs(q_h - q_h_cond) > 1.0e-6 * max(q_h, 1.0):
+                    fp_ok = False
 
     if not fp_ok:
         var shoot_code = _solve_cascade_bracketed_shooting(
@@ -1985,9 +2027,20 @@ def _solve_diurnal_core(
     var traj_stage_ever_active = Array[Bool, MAX_STAGES](fill=False)
     var traj_any_active = False
 
-    # Active segment knot range [seg_idx_lo, seg_idx_hi] for exact piecewise-linear forcing
-    var seg_idx_lo: Int = 0
-    var seg_idx_hi: Int = 1
+    # Segment forcing endpoints (exact piecewise-linear interpolation on [t_a, t_b])
+    var seg_ta: Float64 = time_ptr.unsafe_offset(0).unsafe_load()
+    var seg_inv_span: Float64 = 0.0
+    var seg_dni_a: Float64 = dni_ptr.unsafe_offset(0).unsafe_load()
+    var seg_dni_d: Float64 = 0.0
+    var seg_dhi_a: Float64 = dhi_ptr.unsafe_offset(0).unsafe_load()
+    var seg_dhi_d: Float64 = 0.0
+    var seg_zen_a: Float64 = zen_ptr.unsafe_offset(0).unsafe_load()
+    var seg_zen_d: Float64 = 0.0
+
+    # Exact zero-approximation scalar cache for FIXED_ZENITH identical theta_z evaluations
+    var has_zen_cache = False
+    var cached_zen_rad: Float64 = 0.0
+    var cached_zen_eta: Float64 = 0.0
 
     def eval_rhs_trial(
         t_s: Float64,
@@ -2012,12 +2065,17 @@ def _solve_diurnal_core(
         imm tracking_mode,
         imm cached_diurnal_eta_bar,
         imm sin_phases,
-        imm time_ptr,
-        imm dni_ptr,
-        imm dhi_ptr,
-        imm zen_ptr,
-        imm seg_idx_lo,
-        imm seg_idx_hi,
+        imm seg_ta,
+        imm seg_inv_span,
+        imm seg_dni_a,
+        imm seg_dni_d,
+        imm seg_dhi_a,
+        imm seg_dhi_d,
+        imm seg_zen_a,
+        imm seg_zen_d,
+        mut has_zen_cache,
+        mut cached_zen_rad,
+        mut cached_zen_eta,
         mut t_guess,
         mut warm,
         mut has_last_eval,
@@ -2036,25 +2094,31 @@ def _solve_diurnal_core(
         var s_1_eval = max(0.0, s_1)
         t_guess = t_k_1
 
-        # Exact piecewise-linear forcing interpolation on [seg_idx_lo, seg_idx_hi]
-        var m_idx = seg_idx_lo
-        while m_idx + 1 < seg_idx_hi and time_ptr.unsafe_offset(m_idx + 1).unsafe_load() < t_s:
-            m_idx += 1
-        var t0_m = time_ptr.unsafe_offset(m_idx).unsafe_load()
-        var t1_m = time_ptr.unsafe_offset(m_idx + 1).unsafe_load()
-        var w_lin = clamp((t_s - t0_m) / (t1_m - t0_m), 0.0, 1.0)
-        var dni_0 = dni_ptr.unsafe_offset(m_idx).unsafe_load()
-        var dhi_0 = dhi_ptr.unsafe_offset(m_idx).unsafe_load()
-        var zen_0 = zen_ptr.unsafe_offset(m_idx).unsafe_load()
-        var dni = dni_0 + w_lin * (dni_ptr.unsafe_offset(m_idx + 1).unsafe_load() - dni_0)
-        var dhi = dhi_0 + w_lin * (dhi_ptr.unsafe_offset(m_idx + 1).unsafe_load() - dhi_0)
-        var theta_z = zen_0 + w_lin * (zen_ptr.unsafe_offset(m_idx + 1).unsafe_load() - zen_0)
+        var w_lin = clamp((t_s - seg_ta) * seg_inv_span, 0.0, 1.0)
+        var dni = seg_dni_a + w_lin * seg_dni_d
+        var dhi = seg_dhi_a + w_lin * seg_dhi_d
+        var theta_z = seg_zen_a + w_lin * seg_zen_d
 
         var cos_inc = max(0.0, cos(theta_z))
         var e_ap_inc_rate = a_ap * (max(0.0, dni) * cos_inc + max(0.0, dhi))
-        var q_solar = absorbed_solar_power_w(
-            dni, dhi, theta_z, a_ap, c_ratio, opt_eff_const,
-            theta_max, sigma_beam, tracking_mode, cached_diurnal_eta_bar, sin_phases,
+        var direct_flux: Float64 = 0.0
+        if dni > 0.0 and cos_inc > 0.0:
+            var eta_bar: Float64
+            if tracking_mode == 0:
+                eta_bar = cached_diurnal_eta_bar
+            else:
+                if has_zen_cache and theta_z == cached_zen_rad:
+                    eta_bar = cached_zen_eta
+                else:
+                    eta_bar = wave_averaged_capture_simd(
+                        c_ratio, theta_max, theta_z, sigma_beam, sin_phases
+                    )
+                    has_zen_cache = True
+                    cached_zen_rad = theta_z
+                    cached_zen_eta = eta_bar
+            direct_flux = dni * cos_inc * eta_bar
+        var q_solar = opt_eff_const * a_ap * (
+            direct_flux + max(0.0, dhi) / c_ratio
         )
         var q_loss_1 = receiver_heat_loss_w(t_k_1, t_amb, ua_loss)
 
@@ -2411,15 +2475,16 @@ def _solve_diurnal_core(
 
         var prev_h: Float64 = -1.0
         var has_fsal_k0 = False
-        var seg = 0
 
-        while seg < num_steps - 1:
+        for seg in range(num_steps - 1):
             var dni_k = dni_ptr.unsafe_offset(seg).unsafe_load()
             var dni_k1 = dni_ptr.unsafe_offset(seg + 1).unsafe_load()
             var dhi_k = dhi_ptr.unsafe_offset(seg).unsafe_load()
             var dhi_k1 = dhi_ptr.unsafe_offset(seg + 1).unsafe_load()
+            var zen_k = zen_ptr.unsafe_offset(seg).unsafe_load()
+            var zen_k1 = zen_ptr.unsafe_offset(seg + 1).unsafe_load()
 
-            # Exact O(1) quiescent nighttime interval skip
+            # Exact O(1) quiescent nighttime interval skip (never skips lit/zenith pulses)
             if (
                 dni_k <= 0.0
                 and dni_k1 <= 0.0
@@ -2434,46 +2499,19 @@ def _solve_diurnal_core(
                     for k_rem in range(seg + 2, num_steps):
                         _ = record_sample_k(k_rem, y_cur, True)
                     break
-                seg += 1
                 continue
 
             var t_a = time_ptr.unsafe_offset(seg).unsafe_load()
-            var seg_end = seg + 1
-
-            # In sweep mode (no per-knot output needed), coalesce smooth interior
-            # daylight knots up to rk45_cap while never stepping across dark/lit
-            # transitions or forcing kinks.
-            if not write_telemetry:
-                while seg_end < num_steps - 1:
-                    var t_next_cand = time_ptr.unsafe_offset(seg_end + 1).unsafe_load()
-                    if (t_next_cand - t_a) > rk45_cap:
-                        break
-                    var dni_prev = dni_ptr.unsafe_offset(seg_end - 1).unsafe_load()
-                    var dni_mid = dni_ptr.unsafe_offset(seg_end).unsafe_load()
-                    var dni_nxt = dni_ptr.unsafe_offset(seg_end + 1).unsafe_load()
-                    var dhi_prev = dhi_ptr.unsafe_offset(seg_end - 1).unsafe_load()
-                    var dhi_mid = dhi_ptr.unsafe_offset(seg_end).unsafe_load()
-                    var dhi_nxt = dhi_ptr.unsafe_offset(seg_end + 1).unsafe_load()
-                    # Never coalesce across sunrise/sunset zero transitions
-                    if (dni_prev <= 0.0 and dni_mid > 0.0) or (dni_mid > 0.0 and dni_nxt <= 0.0):
-                        break
-                    if (dhi_prev <= 0.0 and dhi_mid > 0.0) or (dhi_mid > 0.0 and dhi_nxt <= 0.0):
-                        break
-                    var t_p = time_ptr.unsafe_offset(seg_end - 1).unsafe_load()
-                    var t_m = time_ptr.unsafe_offset(seg_end).unsafe_load()
-                    var alpha_m = (t_m - t_p) / (t_next_cand - t_p)
-                    var dni_lin = dni_prev + alpha_m * (dni_nxt - dni_prev)
-                    var dhi_lin = dhi_prev + alpha_m * (dhi_nxt - dhi_prev)
-                    if abs(dni_mid - dni_lin) > 0.005 * max(1.0, abs(dni_mid)):
-                        break
-                    if abs(dhi_mid - dhi_lin) > 0.005 * max(1.0, abs(dhi_mid)):
-                        break
-                    seg_end += 1
-
-            var t_b = time_ptr.unsafe_offset(seg_end).unsafe_load()
+            var t_b = time_ptr.unsafe_offset(seg + 1).unsafe_load()
             var span = t_b - t_a
-            seg_idx_lo = seg
-            seg_idx_hi = seg_end
+            seg_ta = t_a
+            seg_inv_span = 1.0 / span
+            seg_dni_a = dni_k
+            seg_dni_d = dni_k1 - dni_k
+            seg_dhi_a = dhi_k
+            seg_dhi_d = dhi_k1 - dhi_k
+            seg_zen_a = zen_k
+            seg_zen_d = zen_k1 - zen_k
 
             var seg_max_step = min(span, rk45_cap)
             var t_sub = t_a
@@ -2547,6 +2585,7 @@ def _solve_diurnal_core(
                         t_next = t_b
                     h_used = t_next - t_sub
                     if h_used <= 0.0:
+                        seg_faulted = True
                         break
 
                     # 4-wide AVX2 SIMD stage updates across padded STATE_CAP = 28
@@ -2869,12 +2908,11 @@ def _solve_diurnal_core(
             # Continuous forcing across knot time_s[seg + 1] preserves FSAL k0!
             has_fsal_k0 = True
 
-            if record_sample_k(seg_end, y_cur, False):
+            if record_sample_k(seg + 1, y_cur, False):
                 faulted = True
-                for k_rem in range(seg_end + 1, num_steps):
+                for k_rem in range(seg + 2, num_steps):
                     _ = record_sample_k(k_rem, y_cur, True)
                 break
-            seg = seg_end
 
     # Finalize summary & per-stage metrics
     var m_d_total: Float64 = 0.0
@@ -3114,10 +3152,13 @@ def _run_sweep_worker(ctx_ptr: ImmPointer[SweepWorkerContext, _]):
         local_params[P_CONCENTRATION_RATIO] = conc_ptr.unsafe_offset(j).unsafe_load()
 
         var lp_ptr = local_params.unsafe_ptr()
-        # Adaptive RK45 (rtol=1e-7, atol=1e-9, stability-capped by 0.5 * tau_char)
+        # Hit every forcing knot; cap RK45 at 60s in DIURNAL_TRACKING and 10s in FIXED_ZENITH
+        var sweep_max_substep: Float64 = (
+            60.0 if Int(round(local_params[P_OPTICAL_TRACKING_MODE])) == 0 else 10.0
+        )
         var m = _solve_diurnal_core(
             lp_ptr, time_ptr, dni_ptr, dhi_ptr, zen_ptr, num_steps, sin_ptr,
-            False, dummy_tel, 240.0, 1.0e-7, 1.0e-9,
+            False, dummy_tel, sweep_max_substep, 1.0e-7, 1.0e-9,
         )
 
         # Borderline scaling-threshold refinement around 0.0 K (CRITICAL/WARNING)
@@ -3321,11 +3362,15 @@ def integrate_wave_optics_mojo(
     if not chk_out[0]:
         return _set_py_error(chk_out[1], chk_out[2])
 
-    # Validate scalar floats (reject booleans & non-numerics)
-    if Bool(builtins.isinstance(conc_ratio_obj, builtins.bool)):
-        return _set_py_error("ValueError", "conc_ratio must be a float, not bool")
-    if Bool(builtins.isinstance(sigma_beam_rad_obj, builtins.bool)):
-        return _set_py_error("ValueError", "sigma_beam_rad must be a float, not bool")
+    # Validate scalar floats (reject Python bool & NumPy np.bool_ with TypeError)
+    if Bool(builtins.isinstance(conc_ratio_obj, builtins.bool)) or Bool(
+        builtins.isinstance(conc_ratio_obj, np_mod.bool_)
+    ):
+        return _set_py_error("TypeError", "conc_ratio must be a float, not bool")
+    if Bool(builtins.isinstance(sigma_beam_rad_obj, builtins.bool)) or Bool(
+        builtins.isinstance(sigma_beam_rad_obj, np_mod.bool_)
+    ):
+        return _set_py_error("TypeError", "sigma_beam_rad must be a float, not bool")
 
     var conc_ratio: Float64
     var sigma_beam_rad: Float64
@@ -3561,17 +3606,23 @@ def sweep_tradespace_2d_mojo(
     if not c4[0]:
         return _set_py_error(c4[1], c4[2])
 
-    # Validate num_workers: integer >= 1 (strictly reject bool / float / NaN)
-    if Bool(builtins.isinstance(num_workers_obj, builtins.bool)):
-        return _set_py_error("ValueError", "num_workers must be an integer >= 1, not bool")
+    # Validate num_workers: integer >= 1 (reject bool/np.bool_ with TypeError; clamp huge ints safely)
+    if Bool(builtins.isinstance(num_workers_obj, builtins.bool)) or Bool(
+        builtins.isinstance(num_workers_obj, np_mod.bool_)
+    ):
+        return _set_py_error("TypeError", "num_workers must be an integer >= 1, not bool")
     var is_int_like = Bool(
         builtins.isinstance(num_workers_obj, builtins.int)
     ) or Bool(builtins.isinstance(num_workers_obj, np_mod.integer))
     if not is_int_like:
         return _set_py_error("ValueError", "num_workers must be an integer >= 1")
-    var num_workers_req = Int(py=num_workers_obj)
-    if num_workers_req < 1:
+    if Bool(num_workers_obj < 1):
         return _set_py_error("ValueError", "num_workers must be >= 1")
+    var num_workers_req: Int
+    if Bool(num_workers_obj > 2):
+        num_workers_req = 2
+    else:
+        num_workers_req = Int(py=num_workers_obj)
 
     var out_mut = out_grid_f64
     var p_span = from_numpy_array[DType.float64](params_f64)

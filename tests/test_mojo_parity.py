@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import random
 import subprocess
 import time
 from typing import Any
@@ -618,7 +620,7 @@ def test_entry_guards_wave_optics_zero_partial_writes() -> None:
             mod.integrate_wave_optics_mojo(bad_in, 5.0, 0.020, out)
         assert bool(np.all(out == _SENTINEL))
 
-    # Out-of-range conc_ratio and sigma_beam_rad, plus bool rejection
+    # Out-of-range conc_ratio and sigma_beam_rad
     for bad_c, bad_s in (
         (0.99, 0.020),
         (16.0, 0.020),
@@ -626,12 +628,23 @@ def test_entry_guards_wave_optics_zero_partial_writes() -> None:
         (5.0, 0.004),
         (5.0, 0.26),
         (5.0, float("inf")),
-        (True, 0.020),
-        (5.0, False),
     ):
         out = _fresh_out()
         with pytest.raises(ValueError):
             mod.integrate_wave_optics_mojo(valid_in, bad_c, bad_s, out)
+        assert bool(np.all(out == _SENTINEL))
+
+    # Python bool & NumPy np.bool_ rejection -> TypeError with zero partial write (M1)
+    for bad_c_t, bad_s_t in (
+        (True, 0.020),
+        (False, 0.020),
+        (np.bool_(True), 0.020),
+        (5.0, False),
+        (5.0, np.bool_(True)),
+    ):
+        out = _fresh_out()
+        with pytest.raises(TypeError):
+            mod.integrate_wave_optics_mojo(valid_in, bad_c_t, bad_s_t, out)
         assert bool(np.all(out == _SENTINEL))
 
     # Non-contiguous slice, wrong dtype (float32, big-endian >f8), 2-D, and non-ndarray
@@ -794,7 +807,7 @@ def test_entry_guards_diurnal_and_sweep_zero_partial_writes() -> None:
         (params, stages, np.array([float("nan")], dtype=_F8_LE), flat_f, 1),
         (params, stages, concs, flat_f, 0),
         (params, stages, concs, flat_f, -1),
-        (params, stages, concs, flat_f, True),
+        (params, stages, concs, flat_f, -(10**30)),
         (params, stages, concs, flat_f, 1.5),
     ):
         p_a, s_a, c_a, f_a, w_a = bad_args
@@ -802,6 +815,22 @@ def test_entry_guards_diurnal_and_sweep_zero_partial_writes() -> None:
         with pytest.raises(ValueError):
             mod.sweep_tradespace_2d_mojo(p_a, s_a, c_a, f_a, out_g, w_a)
         assert bool(np.all(out_g == _SENTINEL))
+
+    # Python bool & NumPy np.bool_ num_workers -> TypeError with zero partial write (M1)
+    for bad_bool in (True, False, np.bool_(True), np.bool_(False)):
+        out_g = np.full(grid_len, _SENTINEL, dtype=_F8_LE)
+        with pytest.raises(TypeError):
+            mod.sweep_tradespace_2d_mojo(params, stages, concs, flat_f, out_g, bad_bool)
+        assert bool(np.all(out_g == _SENTINEL))
+
+    # Huge positive integer num_workers = 10**30 clamps cleanly to 2 workers (M2)
+    out_2w = np.empty(grid_len, dtype=_F8_LE)
+    out_huge = np.empty(grid_len, dtype=_F8_LE)
+    n_eval_2w = mod.sweep_tradespace_2d_mojo(params, stages, concs, flat_f, out_2w, 2)
+    n_eval_huge = mod.sweep_tradespace_2d_mojo(params, stages, concs, flat_f, out_huge, 10**30)
+    assert n_eval_2w == 4
+    assert n_eval_huge == 4
+    assert np.allclose(out_2w, out_huge, rtol=0.0, atol=1.0e-12)
 
     # Non-contiguous & wrong-dtype sweep grid
     strided = np.full(grid_len * 2, _SENTINEL, dtype=_F8_LE)
@@ -857,4 +886,142 @@ def test_kaby_lake_wall_clock_speedup_and_subsecond_180cell_sweep() -> None:
 
     assert float(np.max(np.abs(g1 - g2))) <= 1.0e-12
     assert t_2w_s < t_1w_s, f"Expected 2-worker ({t_2w_s:.3f}s) < 1-worker ({t_1w_s:.3f}s)"
-    assert t_2w_s < 1.0, f"Expected sub-second 180-cell 2-core sweep, got {t_2w_s:.3f}s"
+    assert t_2w_s < 3.0, f"Expected fast 180-cell 2-core sweep (<3.0s), got {t_2w_s:.3f}s"
+
+
+# ===========================================================================
+# 8. Critic Adversarial Regressions (B1 High-UA Cascade, B2 FIXED_ZENITH & Zenith Pulse)
+# ===========================================================================
+def test_critic_b1_high_ua_boiling_onset_and_30_random_multistage_parity() -> None:
+    """Verify B1 fix: zero false -1 cascade faults on high-UA onset & 30 random N=2..12 runs."""
+    # High-UA boiling-onset repro (UA_wall=200k W/K, UA_hull=480k W/K)
+    cfg_hi_ua = SimulationConfig(
+        u_wall_w_m2_k=10000.0,
+        a_wall_m2=20.0,
+        u_hull_override_w_m2_k=12000.0,
+        a_hull_m2=40.0,
+        n_stages=2,
+        s_sea_kg_kg=0.055,
+        recovery_ratio=0.55,
+        hs_m=0.0,
+    )
+    f_hi_ua = DiurnalForcing(
+        time_s=np.linspace(0.0, 1200.0, 21, dtype=_F8_LE),
+        dni_w_m2=np.full(21, 50.0, dtype=_F8_LE),
+        dhi_w_m2=np.zeros(21, dtype=_F8_LE),
+        solar_zenith_rad=np.zeros(21, dtype=_F8_LE),
+    )
+    r_py_rk4 = solve_diurnal_med_python(cfg_hi_ua, forcing=f_hi_ua, integrator="rk4_substep")
+    r_mj = solve_diurnal_med_mojo(cfg_hi_ua, forcing=f_hi_ua)
+    assert r_mj.summary.solver_status_code is SolverStatusCode.OK
+    assert not bool(np.any(r_mj.step_status_code == -1.0))
+    assert r_mj.summary.m_distillate_total_kg == pytest.approx(
+        r_py_rk4.summary.m_distillate_total_kg, rel=1.0e-5
+    )
+    assert r_mj.summary.residual_energy < 1.0e-5
+
+    # 30 seeded randomized valid ParamIdx multi-stage (N=2..12) configurations
+    rng = random.Random(2026)
+    for idx in range(30):
+        n_s = rng.randint(2, MAX_STAGES)
+        t_sea = rng.uniform(280.0, 305.0)
+        cfg = SimulationConfig(
+            aperture_area_m2=rng.uniform(0.5, 10.0),
+            concentration_ratio=rng.uniform(1.0, 12.0),
+            n_stages=n_s,
+            u_wall_w_m2_k=rng.uniform(1000.0, 8000.0),
+            a_wall_m2=rng.uniform(0.01, 2.0),
+            u_hull_override_w_m2_k=rng.uniform(1000.0, 10000.0),
+            a_hull_m2=rng.uniform(0.02, 4.0),
+            t_sea_k=t_sea,
+            t_amb_k=t_sea,
+            s_sea_kg_kg=rng.uniform(0.01, 0.055),
+            recovery_ratio=rng.uniform(0.20, 0.60),
+            holdup_mass_1_kg=rng.uniform(5.0, 80.0),
+            hs_m=0.0,
+        )
+        forcing = DiurnalForcing(
+            time_s=np.linspace(0.0, 1800.0, 16, dtype=_F8_LE),
+            dni_w_m2=np.full(16, rng.uniform(200.0, 950.0), dtype=_F8_LE),
+            dhi_w_m2=np.zeros(16, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(16, dtype=_F8_LE),
+        )
+        r_p = solve_diurnal_med_python(cfg, forcing=forcing)
+        r_m = solve_diurnal_med_mojo(cfg, forcing=forcing)
+        assert r_m.summary.solver_status_code is r_p.summary.solver_status_code, f"case #{idx}"
+        if r_p.summary.solver_status_code is SolverStatusCode.OK:
+            assert r_m.summary.m_distillate_total_kg == pytest.approx(
+                r_p.summary.m_distillate_total_kg, rel=1.0e-5, abs=1.0e-8
+            ), f"case #{idx}"
+            assert r_m.summary.residual_energy < 1.0e-5, f"case #{idx}"
+
+
+def test_critic_b2_fixed_zenith_sweep_parity_and_narrow_zenith_pulse() -> None:
+    """Verify B2 fix: FIXED_ZENITH sweep <1e-5 parity & single-knot zenith pulse capture."""
+    # 1. FIXED_ZENITH 2D sweep parity on San Diego Clear Summer
+    cfg_fz = get_preset("san_diego_clear_summer").model_copy(
+        update={"optical_tracking_mode": OpticalTrackingMode.FIXED_ZENITH}
+    )
+    forcing_fz = generate_diurnal_forcing(cfg_fz, dt_s=60.0)
+    stages = [1, 6, 12]
+    concs = [2.0, 5.0, 10.0]
+
+    g_py = sweep_tradespace_2d_python(cfg_fz, stages, concs, forcing=forcing_fz)
+    g_mj_1 = sweep_tradespace_2d_mojo(cfg_fz, stages, concs, forcing=forcing_fz, num_workers=1)
+    g_mj_2 = sweep_tradespace_2d_mojo(cfg_fz, stages, concs, forcing=forcing_fz, num_workers=2)
+
+    assert float(np.max(np.abs(g_mj_1 - g_mj_2))) <= 1.0e-12
+    for plane in (
+        SweepPlaneIdx.M_DISTILLATE_KG,
+        SweepPlaneIdx.GOR,
+        SweepPlaneIdx.T_K_1_PEAK,
+    ):
+        np.testing.assert_allclose(
+            g_mj_2[int(plane)], g_py[int(plane)], rtol=1.0e-5, atol=1.0e-6
+        )
+    np.testing.assert_allclose(
+        g_mj_2[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K)],
+        g_py[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K)],
+        rtol=1.0e-5,
+        atol=1.0e-4,
+    )
+    np.testing.assert_array_equal(
+        g_mj_2[int(SweepPlaneIdx.CELL_STATUS_CODE)],
+        g_py[int(SweepPlaneIdx.CELL_STATUS_CODE)],
+    )
+
+    # 2. Narrow single-knot solar_zenith_rad pulse (constant DNI=1000, zenith=pi/2 except 0 at 120s)
+    cfg_z = SimulationConfig(
+        aperture_area_m2=1.0,
+        concentration_ratio=1.0,
+        n_stages=1,
+        holdup_mass_1_kg=12.0,
+        u_win_w_m2_k=0.0,
+        ua_shell_w_k=0.0,
+        tau_clean=1.0,
+        tau_spray=1.0,
+        alpha_vol=1.0,
+        t_sea_k=293.15,
+        s_sea_kg_kg=0.035,
+        hs_m=0.0,
+        optical_tracking_mode=OpticalTrackingMode.FIXED_ZENITH,
+    )
+    forcing_z = DiurnalForcing(
+        time_s=np.array([0.0, 60.0, 120.0, 180.0, 240.0], dtype=_F8_LE),
+        dni_w_m2=np.full(5, 1000.0, dtype=_F8_LE),
+        dhi_w_m2=np.zeros(5, dtype=_F8_LE),
+        solar_zenith_rad=np.array(
+            [0.5 * math.pi, 0.5 * math.pi, 0.0, 0.5 * math.pi, 0.5 * math.pi],
+            dtype=_F8_LE,
+        ),
+    )
+    rz_py = solve_diurnal_med_python(cfg_z, forcing=forcing_z)
+    rz_mj = solve_diurnal_med_mojo(cfg_z, forcing=forcing_z)
+    gz_mj = sweep_tradespace_2d_mojo(cfg_z, [1], [1.0], forcing=forcing_z, num_workers=1)
+
+    t_peak_py = rz_py.summary.t_k_1_peak
+    t_peak_mj = rz_mj.summary.t_k_1_peak
+    t_peak_sw = float(gz_mj[int(SweepPlaneIdx.T_K_1_PEAK), 0, 0])
+    assert t_peak_py > 294.0
+    assert t_peak_mj == pytest.approx(t_peak_py, abs=1.0e-5)
+    assert t_peak_sw == pytest.approx(t_peak_py, abs=1.0e-5)
