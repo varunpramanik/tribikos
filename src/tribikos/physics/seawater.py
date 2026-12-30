@@ -100,36 +100,125 @@ def h_f_w(t_k: float) -> float:
     return h_sw(t_k, 0.0)
 
 
+_TEMP_INV_LO_K: float = 250.0
+_TEMP_INV_HI_K: float = 455.0
+_S_INV_MIN_KG_KG: float = -1.0e-6
+_S_INV_MAX_KG_KG: float = 0.16
+
+
 def temperature_from_enthalpy_sw(
     h_j_kg: float,
     s: float,
     t_guess_k: float = 298.15,
+    *,
+    tol_k: float = 5.0e-13,
 ) -> float:
-    """Invert ``h_sw(T_K, s) = h_j_kg`` for ``T_K`` [K] via exact Newton iteration.
+    """Invert ``h_sw(T_K, s) = h_j_kg`` for ``T_K`` [K] via safeguarded Newton-bisection.
 
-    Uses the exact analytical derivative ``dh_sw/dT_K == cp_sw(T_K, s)`` and
-    converges to ``< 1e-12 K`` in 2–4 iterations across the Tribikos domain.
+    Uses the exact analytical derivative ``dh_sw/dT_K == cp_sw(T_K, s)``, dynamic
+    sign-change bracketing, and a roundoff-aware stopping threshold
+    ``max(tol_k, 8 * ulp(max(|T_K|, 273.15)))`` so 2-ULP IEEE-754 polynomial
+    roundoff never causes limit-cycle non-convergence while preserving
+    ``< 1e-12 K`` accuracy across the full Tribikos domain.
     """
-    if not (math.isfinite(h_j_kg) and math.isfinite(s) and math.isfinite(t_guess_k)):
+    if not (
+        math.isfinite(h_j_kg)
+        and math.isfinite(s)
+        and math.isfinite(t_guess_k)
+        and math.isfinite(tol_k)
+    ):
         raise ValueError(
             f"Non-finite inputs to temperature_from_enthalpy_sw: "
-            f"h={h_j_kg}, s={s}, t_guess_k={t_guess_k}"
+            f"h={h_j_kg}, s={s}, t_guess_k={t_guess_k}, tol_k={tol_k}"
+        )
+    if s < _S_INV_MIN_KG_KG or s > _S_INV_MAX_KG_KG:
+        raise ValueError(
+            f"Salinity s={s} outside safe inversion range "
+            f"[{_S_INV_MIN_KG_KG}, {_S_INV_MAX_KG_KG}]"
+        )
+    s_eval = max(0.0, s)
+
+    t_k = min(max(t_guess_k, _TEMP_INV_LO_K), _TEMP_INV_HI_K)
+    t_lo: float | None = None
+    t_hi: float | None = None
+    prev_abs_step = math.inf
+
+    for _ in range(32):
+        res = h_sw(t_k, s_eval) - h_j_kg
+        if res == 0.0:
+            return t_k
+        if res < 0.0:
+            if t_lo is None or t_k > t_lo:
+                t_lo = t_k
+        else:
+            if t_hi is None or t_k < t_hi:
+                t_hi = t_k
+
+        eff_tol = max(tol_k, 8.0 * math.ulp(max(abs(t_k), T_REF_K)))
+        if t_lo is not None and t_hi is not None and (t_hi - t_lo) <= eff_tol:
+            return 0.5 * (t_lo + t_hi)
+
+        cp = cp_sw(t_k, s_eval)
+        if cp <= 0.0 or not math.isfinite(cp):
+            raise ValueError(f"Non-positive or non-finite cp_sw={cp} at T_K={t_k}, s={s_eval}")
+
+        step = res / cp
+        abs_step = abs(step)
+        if abs_step <= eff_tol:
+            return t_k - step
+
+        t_cand = t_k - step
+        use_bisect = False
+        if t_lo is not None and t_hi is not None:
+            if not (t_lo < t_cand < t_hi) or abs_step >= 0.9 * prev_abs_step:
+                use_bisect = True
+
+        if use_bisect and t_lo is not None and t_hi is not None:
+            t_next = 0.5 * (t_lo + t_hi)
+            if t_next == t_lo or t_next == t_hi:
+                return t_next
+            t_k = t_next
+            prev_abs_step = abs(t_hi - t_lo)
+        else:
+            if t_cand < _TEMP_INV_LO_K or t_cand > _TEMP_INV_HI_K:
+                break
+            t_k = t_cand
+            prev_abs_step = abs_step
+
+    # Guaranteed fallback bracket on [_TEMP_INV_LO_K, _TEMP_INV_HI_K]
+    res_lo = h_sw(_TEMP_INV_LO_K, s_eval) - h_j_kg
+    res_hi = h_sw(_TEMP_INV_HI_K, s_eval) - h_j_kg
+    if res_lo > 0.0 or res_hi < 0.0:
+        raise ValueError(
+            f"Enthalpy h={h_j_kg} J/kg (s={s_eval}) outside safe polynomial bounds "
+            f"[{_TEMP_INV_LO_K}, {_TEMP_INV_HI_K}] K"
         )
 
-    t_k = t_guess_k
-    for _ in range(32):
-        res = h_sw(t_k, s) - h_j_kg
-        cp = cp_sw(t_k, s)
-        if cp <= 0.0 or not math.isfinite(cp):
-            raise ValueError(f"Non-positive or non-finite cp_sw={cp} at T_K={t_k}, s={s}")
-        step = res / cp
-        t_k -= step
-        if abs(step) < 1.0e-13:
+    lo = _TEMP_INV_LO_K
+    hi = _TEMP_INV_HI_K
+    t_k = 0.5 * (lo + hi)
+    for _ in range(64):
+        res = h_sw(t_k, s_eval) - h_j_kg
+        if res == 0.0:
             return t_k
+        if res < 0.0:
+            lo = t_k
+        else:
+            hi = t_k
+        eff_tol = max(tol_k, 8.0 * math.ulp(max(abs(t_k), T_REF_K)))
+        if (hi - lo) <= eff_tol:
+            return 0.5 * (lo + hi)
+        cp = cp_sw(t_k, s_eval)
+        t_cand = t_k - res / cp if (cp > 0.0 and math.isfinite(cp)) else 0.5 * (lo + hi)
+        if lo < t_cand < hi:
+            t_k = t_cand
+        else:
+            t_next = 0.5 * (lo + hi)
+            if t_next == lo or t_next == hi:
+                return t_next
+            t_k = t_next
 
-    raise ValueError(
-        f"temperature_from_enthalpy_sw failed to converge for h={h_j_kg}, s={s}"
-    )
+    return 0.5 * (lo + hi)
 
 
 def rho_sw(t_k: float, s: float) -> float:

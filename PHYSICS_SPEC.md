@@ -174,7 +174,7 @@ Integrate the **extensive conserved state vector** $\mathbf{y}(t) = \big[M_{\tex
    $$\frac{dM_{\text{salt},1}}{dt} = \dot{m}_{f}\,s_{\text{sea}} - \dot{m}_{b,1}\,s_1$$
 2. **Extensive Total Enthalpy Balance:**
    $$\frac{dH_1}{dt} = \dot{Q}_{\text{solar}}(t) - \dot{Q}_{\text{loss},1}(T_{K,1}, C) + \dot{m}_f\,h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}}) - \dot{m}_{d,1}\,h_v(T_{K,1}, T_{v,1}) - \dot{m}_{b,1}\,h_{\text{sw}}(T_{K,1}, s_1)$$
-   where $T_{K,1}$ is recovered at every sub-step from $H_1 = M_1\,h_{\text{sw}}(T_{K,1}, s_1)$ via 2–3 Newton iterations ($\partial h_{\text{sw}}/\partial T_K \equiv c_{p,\text{sw}}$), and $T_{K,\text{feed}} = T_{K,\text{sea}}$ unless a preheater model is enabled.
+   where $T_{K,1}$ is recovered at every sub-step from $H_1 = M_1\,h_{\text{sw}}(T_{K,1}, s_1)$ via safeguarded Newton-bisection ($\partial h_{\text{sw}}/\partial T_K \equiv c_{p,\text{sw}}$) with a roundoff-aware stopping threshold $\max\big(5.0 \times 10^{-13}\text{ K},\; 8\,\operatorname{ulp}(\max(|T_K|, 273.15))\big)$ (achieving $< 10^{-12}\text{ K}$ accuracy in 2–4 iterations without 2-ULP IEEE-754 limit cycles), and $T_{K,\text{feed}} = T_{K,\text{sea}}$ unless a preheater model is enabled.
 3. **Geometry-Coupled Receiver Heat Loss ($\dot{Q}_{\text{loss},1}$):**
    Higher optical concentration $C$ shrinks the hot quartz receiver aperture area $A_{\text{abs}}(C) = A_{\text{ap}} / C$, creating the true physical trade-off between reduced thermal loss and narrower angular wave-tilt acceptance:
    $$\dot{Q}_{\text{loss},1}(T_{K,1}, C) = \left(U_{\text{win}}\,\frac{A_{\text{ap}}}{C} + (UA)_{\text{shell}}\right)\max\big(0.0,\; T_{K,1} - T_{K,\text{amb}}\big)$$

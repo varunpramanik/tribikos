@@ -41,6 +41,7 @@
 
 ### Milestone 2.5 — Mojo 1.3.0 AVX2 SIMD Shared-Library Kernels (`milestone/m2.5-mojo-simd`)
 - [ ] Implement `src/mojo/tribikos_kernels.mojo` conforming to `FFI_ABI_VERSION = 1` (`solve_diurnal_med_mojo`, `sweep_tradespace_2d_mojo`, `integrate_wave_optics_mojo`) using unified `def`, `from_numpy_array[DType.float64]`, `SIMD[DType.float64, 4]`, `std.algorithm.vectorize`, and shared `LN_PSAT_HORNER_COEFFS`
+- [ ] Port the exact roundoff-aware (`max(5.0e-13 K, 8 * ulp(max(|T_K|, 273.15)))`) + bracket-safeguarded `temperature_from_enthalpy_sw` Newton-bisection stopping rule into `src/mojo/tribikos_kernels.mojo` so native ODE inversion never hits 2-ULP limit cycles.
 - [ ] Implement lightweight 2-worker POSIX `pthread_create` / `pthread_join` sweep dispatcher via `std.ffi.external_call` capped at `PHYSICAL_CORES = 2` with owner handle lifetime pinning and guaranteed `pthread_join` cleanup on partial thread-spawn failure
 - [ ] Build `src/tribikos/tribikos_kernels.so` via `make build-mojo` (`--target-cpu skylake`) and verify `0` AVX-512 `zmm` instructions via `objdump -d`
 - [ ] Implement `tests/test_mojo_parity.py`: Python ↔ Mojo `rtol < 1e-5` across all 4 presets, `TV-OPT-2A..2E` `atol < 1e-4`, `num_workers=1` vs `num_workers=2` numerical equality on odd/prime (`3 × 5`) and full (`12 × 15`) grids, invalid-buffer entry-guard tests (including overlapping-slice byte-range aliasing `a[:-1]` vs `a[1:]` on 1,442 floats, non-finite inputs, non-monotonic `time_s`, and no-partial-write verification), and Kaby Lake wall-clock speedup benchmarks

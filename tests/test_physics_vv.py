@@ -285,7 +285,7 @@ def test_suite1_tv_sw_1d_knife_edge_and_caso4_crossover() -> None:
 
 
 def test_suite1_enthalpy_exact_integral_and_newton_inversion() -> None:
-    """Verify analytical ``h_sw`` matches ``quad(cp_sw)`` and Newton inverts to ``< 1e-12 K``."""
+    """Verify analytical ``h_sw`` matches ``quad(cp_sw)`` and safeguarded Newton < 1e-12 K."""
     for t_k in (278.15, 298.15, 333.15, 373.15, 408.15):
         assert h_f_w(t_k) == h_sw(t_k, 0.0)
         for s in (0.0, 0.035, 0.070, 0.120):
@@ -299,6 +299,47 @@ def test_suite1_enthalpy_exact_integral_and_newton_inversion() -> None:
             assert abs(h_exact - float(h_quad)) < 1.0e-7
             t_rec = temperature_from_enthalpy_sw(h_exact, s, t_guess_k=310.0)
             assert abs(t_rec - t_k) < 1.0e-12
+
+
+def test_suite1_enthalpy_inversion_2ulp_limit_cycle_and_20k_simpson() -> None:
+    """Verify 2-ULP Astra reproducers and 20,000 independent Simpson-rule inversions."""
+    # Exact Astra 2-ULP limit-cycle reproducers (including strict tol_k=1e-13 caller)
+    for tol in (5.0e-13, 1.0e-13):
+        t1 = temperature_from_enthalpy_sw(390250.0, 0.04, t_guess_k=293.15, tol_k=tol)
+        assert t1 == pytest.approx(371.0237960817683, abs=1.0e-12)
+        assert abs(h_sw(t1, 0.04) - 390250.0) / cp_sw(t1, 0.04) < 1.0e-12
+
+        t2 = temperature_from_enthalpy_sw(
+            313988.5408970131,
+            0.06344898694405954,
+            t_guess_k=354.24259720418763,
+            tol_k=tol,
+        )
+        assert t2 == pytest.approx(354.2412467699362, abs=1.0e-12)
+        assert abs(h_sw(t2, 0.06344898694405954) - 313988.5408970131) / cp_sw(
+            t2, 0.06344898694405954
+        ) < 1.0e-12
+
+    # 20,000 random valid (T, s, arbitrary_guess) with independent Simpson-rule target h
+    rng = random.Random(20261230)
+    max_abs_err = 0.0
+    for _ in range(20_000):
+        t_c = rng.uniform(5.0, 135.0)
+        t_true = T_REF_K + t_c
+        s = rng.uniform(0.0, 0.120)
+        t_guess = rng.uniform(278.15, 408.15)
+        # Simpson's rule is exact for cubic cp_sw, but produces independent IEEE-754 rounding
+        h_simpson = (
+            t_c
+            * (cp_sw(T_REF_K, s) + 4.0 * cp_sw(T_REF_K + 0.5 * t_c, s) + cp_sw(t_true, s))
+            / 6.0
+        )
+        t_est = temperature_from_enthalpy_sw(h_simpson, s, t_guess_k=t_guess)
+        err = abs(t_est - t_true)
+        if err > max_abs_err:
+            max_abs_err = err
+
+    assert max_abs_err < 1.0e-12
 
 
 def test_suite1_iapws_si_parity_and_cold_vapor_corner() -> None:
@@ -1338,3 +1379,21 @@ def test_suite7_unified_presolve_parameter_validation() -> None:
 
     with pytest.raises(ValidationError):
         sweep_tradespace_2d_python(base_cfg, stages=[13], concentrations=[3.0])
+
+
+def test_suite7_san_diego_single_stage_15m2_full_day_no_2ulp_abort() -> None:
+    """Verify San Diego N=1 A_ap=15 m^2 completes 24 h without 2-ULP Newton abort."""
+    cfg_15 = get_preset("san_diego_clear_summer").model_copy(
+        update={"n_stages": 1, "aperture_area_m2": 15.0}
+    )
+    integrators: tuple[Literal["rk45", "rk4_substep"], ...] = ("rk45", "rk4_substep")
+    for integ in integrators:
+        res = solve_diurnal_med_python(cfg_15, dt_s=60.0, integrator=integ)
+        s = res.summary
+        assert s.solver_status_code is SolverStatusCode.OK
+        assert not bool(np.any(res.step_status_code == -1.0))
+        assert s.m_distillate_total_kg == pytest.approx(112.41837204, rel=1.0e-5)
+        assert s.t_k_1_peak == pytest.approx(354.687185, abs=5.0e-3)
+        assert s.residual_water_mass < 1.0e-6
+        assert s.residual_salt_mass < 1.0e-6
+        assert s.residual_energy < 1.0e-5

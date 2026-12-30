@@ -681,6 +681,45 @@ def solve_diurnal_med_python(
                             interval_faulted = True
                             break
 
+                    # Refine Stage-1 scaling margin minimum when salinity shifts near threshold
+                    m1_prev = evaluate_stage_scaling(
+                        t_prev_state, s_prev_state, is_volumetric_stage1=True
+                    ).margin_k
+                    m1_mid = evaluate_stage_scaling(
+                        t_mid_s, s_mid_s, is_volumetric_stage1=True
+                    ).margin_k
+                    m1_end = evaluate_stage_scaling(
+                        t_end_s, s_end_s, is_volumetric_stage1=True
+                    ).margin_k
+                    if (
+                        abs(s_end_s - s_prev_state) > 1.0e-9
+                        and min(m1_prev, m1_mid, m1_end) < 5.0
+                        and m1_mid < min(m1_prev, m1_end)
+                    ):
+                        def _neg_margin1_dense(
+                            t_q: float, d_fn: Any = dense, t_g: float = t_mid_s
+                        ) -> float:
+                            yq = np.asarray(d_fn(t_q), dtype=_F8_LE)
+                            rec = _recover_stage1_state(
+                                float(yq[_IDX_M_SALT_1]),
+                                float(yq[_IDX_H_1]),
+                                m_1,
+                                t_g,
+                                allow_trial_extrapolation=True,
+                            )
+                            if rec is None:
+                                return 1.0e6
+                            return -evaluate_stage_scaling(
+                                rec[0], max(0.0, rec[1]), is_volumetric_stage1=True
+                            ).margin_k
+
+                        t_mstar = _golden_section_max_time(t_prev, t_next, _neg_margin1_dense)
+                        y_mstar = np.asarray(dense(t_mstar), dtype=_F8_LE)
+                        ok_mstar, _, _ = validate_and_record_accepted(y_mstar)
+                        if not ok_mstar:
+                            interval_faulted = True
+                            break
+
                     # Also scan interior points when approaching domain boundaries
                     if (
                         _near_domain_boundary(t_prev_state, s_prev_state)
@@ -792,6 +831,50 @@ def solve_diurnal_med_python(
                             y_star = _hermite_eval(u_star, h, y_cur, k1, y_next, dy_end_use)
                             ok_star, _, _ = validate_and_record_accepted(y_star)
                             if not ok_star:
+                                interval_faulted = True
+                                break
+
+                        m1_prev = evaluate_stage_scaling(
+                            t_cur, s_cur, is_volumetric_stage1=True
+                        ).margin_k
+                        m1_mid = evaluate_stage_scaling(
+                            t_mid_s, s_mid_s, is_volumetric_stage1=True
+                        ).margin_k
+                        m1_end = evaluate_stage_scaling(
+                            t_next_s, s_next_s, is_volumetric_stage1=True
+                        ).margin_k
+                        if (
+                            abs(s_next_s - s_cur) > 1.0e-9
+                            and min(m1_prev, m1_mid, m1_end) < 5.0
+                            and m1_mid < min(m1_prev, m1_end)
+                        ):
+                            def _neg_margin1_hermite(
+                                u_q: float,
+                                hh: float = h,
+                                y0_s: NDArray[np.float64] = y_cur,
+                                d0_s: NDArray[np.float64] = k1,
+                                y1_s: NDArray[np.float64] = y_next,
+                                d1_s: NDArray[np.float64] = dy_end_use,
+                                t_g: float = t_mid_s,
+                            ) -> float:
+                                yq = _hermite_eval(u_q, hh, y0_s, d0_s, y1_s, d1_s)
+                                rec = _recover_stage1_state(
+                                    float(yq[_IDX_M_SALT_1]),
+                                    float(yq[_IDX_H_1]),
+                                    m_1,
+                                    t_g,
+                                    allow_trial_extrapolation=True,
+                                )
+                                if rec is None:
+                                    return 1.0e6
+                                return -evaluate_stage_scaling(
+                                    rec[0], max(0.0, rec[1]), is_volumetric_stage1=True
+                                ).margin_k
+
+                            u_mstar = _golden_section_max_time(0.0, 1.0, _neg_margin1_hermite)
+                            y_mstar = _hermite_eval(u_mstar, h, y_cur, k1, y_next, dy_end_use)
+                            ok_mstar, _, _ = validate_and_record_accepted(y_mstar)
+                            if not ok_mstar:
                                 interval_faulted = True
                                 break
 
