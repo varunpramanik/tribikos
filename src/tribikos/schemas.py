@@ -463,6 +463,26 @@ class DiurnalSummary(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class EnergyExergyDiagnostics:
+    """Extended First-Law energy split and scoped Second-Law diagnostics (base SI).
+
+    Populated by the Python reference oracle (and derivable from API telemetry)
+    per ``PHYSICS_SPEC.md`` §4.4. ``exergy_unalloc_j`` is strictly signed
+    (no ``max(0, ...)`` clamp).
+    """
+
+    e_ap_inc_j: float
+    e_loss_opt_j: float
+    delta_h_streams_net_j: float
+    delta_h_1_j: float
+    exergy_thermal_in_j: float
+    exergy_loss_1_j: float
+    w_rev_bench_j: float
+    exergy_unalloc_j: float
+    k_peak: int
+
+
+@dataclass(frozen=True, slots=True)
 class DiurnalResult:
     """Structured base-SI output from a 24-hour diurnal MED simulation.
 
@@ -481,6 +501,7 @@ class DiurnalResult:
     summary: DiurnalSummary
     stage_profiles: tuple[StageProfileEntry, ...]
     time_s: NDArray[np.float64] | None = None
+    diagnostics: EnergyExergyDiagnostics | None = None
 
     @property
     def num_steps(self) -> int:
@@ -730,6 +751,7 @@ __all__ = [
     "SimulationConfig",
     "StageProfileEntry",
     "DiurnalSummary",
+    "EnergyExergyDiagnostics",
     "DiurnalResult",
     "pack_telemetry_buffer",
     "unpack_telemetry_buffer",
