@@ -20,11 +20,14 @@ from tribikos.schemas import (
     PARAM_VECTOR_LEN,
     PSAT_T_MAX_K,
     PSAT_T_MIN_K,
+    SIGMA_BEAM_MAX_RAD,
+    SIGMA_BEAM_MIN_RAD,
     STAGE_PROFILE_FIELD_COUNT,
     STAGE_PROFILE_VECTOR_LEN,
     SUMMARY_VECTOR_LEN,
     SWEEP_PLANE_COUNT,
     TELEMETRY_CHANNEL_COUNT,
+    WAVE_PHASE_QUADRATURE_POINTS,
     OpticalTrackingMode,
     ParamIdx,
     SolverStatusCode,
@@ -105,6 +108,76 @@ def test_ffi_abi_schema_indices_contiguous() -> None:
     assert int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED) == -1
     assert int(SolverStatusCode.OK) == 0
     assert int(SolverStatusCode.DORMANT_OR_BPE_CHOKED) == 1
+    assert SIGMA_BEAM_MIN_RAD == 0.005
+    assert SIGMA_BEAM_MAX_RAD == 0.25
+    assert WAVE_PHASE_QUADRATURE_POINTS == 256
+
+
+def test_ffi_abi_exact_member_index_pins() -> None:
+    """Pin exact integer slot assignments for every FFI ABI v1 enum member."""
+    assert [(m.name, int(m)) for m in ParamIdx] == [
+        ("APERTURE_AREA_M2", 0),
+        ("CONCENTRATION_RATIO", 1),
+        ("N_STAGES", 2),
+        ("U_WALL_W_M2_K", 3),
+        ("A_WALL_M2", 4),
+        ("U_HULL_W_M2_K", 5),
+        ("A_HULL_M2", 6),
+        ("T_SEA_K", 7),
+        ("S_SEA_KG_KG", 8),
+        ("T_AMB_K", 9),
+        ("RECOVERY_RATIO", 10),
+        ("HOLDUP_MASS_1_KG", 11),
+        ("U_WIN_W_M2_K", 12),
+        ("UA_SHELL_W_K", 13),
+        ("TAU_CLEAN", 14),
+        ("TAU_SPRAY", 15),
+        ("ALPHA_VOL", 16),
+        ("SIGMA_BEAM_RAD", 17),
+        ("THETA_MAX_RAD", 18),
+        ("OPTICAL_TRACKING_MODE", 19),
+    ]
+    assert [(m.name, int(m)) for m in TelemetryChannelIdx] == [
+        ("T_K_1", 0),
+        ("S_1_KG_KG", 1),
+        ("M_DOT_DISTILLATE_TOTAL_KG_S", 2),
+        ("Q_SOLAR_W", 3),
+        ("Q_LOSS_1_W", 4),
+        ("Q_HULL_W", 5),
+        ("MIN_SCALING_MARGIN_K", 6),
+        ("STEP_STATUS_CODE", 7),
+    ]
+    assert [(m.name, int(m)) for m in SummaryIdx] == [
+        ("M_DISTILLATE_TOTAL_KG", 0),
+        ("GOR", 1),
+        ("T_K_1_PEAK", 2),
+        ("S_MAX_KG_KG", 3),
+        ("MIN_SCALING_MARGIN_K", 4),
+        ("Q_SOLAR_TOTAL_J", 5),
+        ("Q_HULL_TOTAL_J", 6),
+        ("Q_LOSS_1_TOTAL_J", 7),
+        ("EXERGY_THERMAL_IN_TOTAL_J", 8),
+        ("RESIDUAL_WATER_MASS", 9),
+        ("RESIDUAL_SALT_MASS", 10),
+        ("RESIDUAL_ENERGY", 11),
+        ("SOLVER_STATUS_CODE", 12),
+        ("FFI_ABI_VERSION_ECHO", 13),
+    ]
+    assert [(m.name, int(m)) for m in StageProfileFieldIdx] == [
+        ("STAGE_T_K_PEAK", 0),
+        ("STAGE_T_V_PEAK", 1),
+        ("STAGE_BPE_PEAK_K", 2),
+        ("STAGE_SALINITY_PEAK_KG_KG", 3),
+        ("STAGE_MIN_SCALING_MARGIN_K", 4),
+        ("STAGE_M_DISTILLATE_KG", 5),
+    ]
+    assert [(m.name, int(m)) for m in SweepPlaneIdx] == [
+        ("M_DISTILLATE_KG", 0),
+        ("GOR", 1),
+        ("T_K_1_PEAK", 2),
+        ("MIN_SCALING_MARGIN_K", 3),
+        ("CELL_STATUS_CODE", 4),
+    ]
 
 
 def test_ln_psat_horner_coeffs_against_iapws() -> None:

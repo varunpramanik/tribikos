@@ -62,6 +62,9 @@ LN_PSAT_HORNER_COEFFS: tuple[float, ...] = (
 # ---------------------------------------------------------------------------
 FFI_ABI_VERSION: int = 1
 MAX_STAGES: int = 12
+SIGMA_BEAM_MIN_RAD: float = 0.005
+SIGMA_BEAM_MAX_RAD: float = 0.25
+WAVE_PHASE_QUADRATURE_POINTS: int = 256
 
 
 class OpticalTrackingMode(IntEnum):
@@ -196,6 +199,9 @@ __all__ = [
     "LN_PSAT_HORNER_COEFFS",
     "FFI_ABI_VERSION",
     "MAX_STAGES",
+    "SIGMA_BEAM_MIN_RAD",
+    "SIGMA_BEAM_MAX_RAD",
+    "WAVE_PHASE_QUADRATURE_POINTS",
     "OpticalTrackingMode",
     "SolverStatusCode",
     "ParamIdx",

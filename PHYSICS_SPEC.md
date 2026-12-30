@@ -105,14 +105,15 @@ $$h_{fg,w}(T_K) = 2.501 \times 10^6 - 2.369 \times 10^3\,T_C + 2.678 \times 10^{
 ## 3. Retrograde Mineral Scaling Boundaries ($\text{CaCO}_3$ & $\text{CaSO}_4$)
 
 Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log evaluations).
-*Model Scope Note:* These empirical Standiford–Badger seawater solubility curves represent baseline Level-1 parametric design envelopes rather than site-specific calibrated carbon-slurry nucleation kinetics.
+*Model Scope & Provenance Note:* The logarithmic $\text{CaSO}_4$ equations below are **Level-1 parametric heuristic fits inspired by Standiford–Badger seawater solubility trends**, serving as baseline parametric design envelopes rather than calibrated site-specific carbon-slurry nucleation kinetics.
 
 1. **Alkaline Scale Advisory ($\text{CaCO}_3 / \text{Mg(OH)}_2$):**
-   Flag an advisory state whenever untreated seawater on metallic surfaces exceeds:
+   Tracked as an **independent boolean advisory** (`alkaline_scale_advisory: bool`), distinct from the $\text{CaSO}_4$ margin status enum below, flagged whenever untreated seawater exceeds:
    $$T_{\text{crit,alk}} = 353.15\text{ K} \quad (80.0^\circ\text{C})$$
+   *(For example, `TV-SW-1E` at $88.0^\circ\text{C}, CF = 2.00$ passes the Stage-1 volumetric $\text{CaSO}_4$ margin check as `SAFE` while simultaneously raising `alkaline_scale_advisory = True`.)*
 
 2. **Calcium Sulfate ($\text{CaSO}_4$) Retrograde Phase Envelope:**
-   Model the two controlling precipitation branches fitted to the **Standiford–Badger seawater $\text{CaSO}_4$ solubility envelope** ($CF \in [0.8, 3.5]$):
+   Model the two controlling precipitation branches (Level-1 parametric heuristic fits inspired by **Standiford–Badger seawater $\text{CaSO}_4$ solubility trends** over $CF \in [0.8, 3.5]$):
    - **Kinetic Hemihydrate Branch ($\text{CaSO}_4 \cdot \frac{1}{2}\text{H}_2\text{O}$ — governs short-residence-time Volumetric Carbon-Seeded Stage 1):**
      $$T_{C,\text{hemi}}(CF) = 122.0 - 38.0\,\ln(CF) - 6.0\,[\ln(CF)]^2 \quad [^{\circ}\text{C}]$$
    - **Equilibrium Gypsum Dihydrate Branch ($\text{CaSO}_4 \cdot 2\text{H}_2\text{O}$ — governs solid opaque metal evaporator walls in Stages $2 \dots N$):**
@@ -151,15 +152,16 @@ Let Concentration Factor be $CF = s / 0.035$ (clamped to $CF \ge 0.5$ in log eva
   $$\text{RAO}_{\text{pitch}}(T_p, \zeta) = \frac{1}{\sqrt{\left[1 - (T_{n,\text{pitch}} / T_p)^2\right]^2 + \left[2\,\zeta\,(T_{n,\text{pitch}} / T_p)\right]^2}}, \qquad \Theta_{\max} = \theta_{\text{wave}} \cdot \text{RAO}_{\text{pitch}}$$
   *(Or reads directly from `rom_hydrodynamics.json` when loaded.)*
 - **Instantaneous Beam Angular Capture Efficiency ($\eta_{\text{capture}}$):**
-  Model finite solar disk + facet dispersion as a Gaussian ray bundle of angular standard deviation $\sigma_{\text{beam}} = 0.020\text{ rad}$ ($1.146^\circ$).
+  Model finite solar disk + facet dispersion as a Gaussian ray bundle of angular standard deviation $\sigma_{\text{beam}} \in [0.005, 0.25]\text{ rad}$ (default `0.020 rad` / `1.146°`; lower bound `0.005 rad` reflects the physical solar disk half-angle floor $\approx 0.00465\text{ rad}$).
   - *Analytical closed form (Python V&V oracle):*
     $$\eta_{\text{capture}}(\theta_{\text{err}}, C) = \frac{1}{2}\left[\operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) - |\theta_{\text{err}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right) + \operatorname{erf}\left(\frac{\theta_{\text{accept}}(C) + |\theta_{\text{err}}|}{\sqrt{2}\,\sigma_{\text{beam}}}\right)\right]$$
   - *Mojo SIMD Clipped Midpoint Ray Quadrature (`integrate_wave_optics_mojo`):* Integrate the unit normal PDF directly over the clipped acceptance window $[z_{\text{lo}}, z_{\text{hi}}] = \big[\max(-8.0,\; (-\theta_{\text{accept}} - |\theta_{\text{err}}|)/\sigma_{\text{beam}}),\; \min(8.0,\; (\theta_{\text{accept}} - |\theta_{\text{err}}|)/\sigma_{\text{beam}})\big]$ using $M = 256$ uniform midpoint rays vectorized across 4-wide `SIMD[DType.float64, 4]` AVX2 lanes (returning `0.0` when $z_{\text{hi}} \le z_{\text{lo}}$):
     $$\eta_{\text{quad}}(\theta_{\text{err}}, C) = \frac{\Delta z}{\sqrt{2\pi}} \sum_{m=0}^{255} \exp\!\left(-\frac{1}{2} z_m^2\right), \quad \Delta z = \frac{z_{\text{hi}} - z_{\text{lo}}}{256}, \quad z_m = z_{\text{lo}} + (m + 0.5)\Delta z$$
     *(Verified max absolute error $5.72 \times 10^{-6} \ll 10^{-4}$ across `TV-OPT-2A..2D` without the step-cutoff oscillation of Gauss-Hermite quadrature.)*
 - **Wave-Cycle Homogenization (Eliminating Diurnal Sampling Aliasing):**
-  Because ocean wave periods $T_p \in [4, 16]\text{ s}$ are two orders of magnitude faster than Stage-1 thermal inertia ($\tau_{\text{th}} \sim 10^3\text{ s}$) and would alias if sampled pointwise at $\Delta t = 60\text{ s}$ (e.g., $60\text{ s} / 10\text{ s} = 6$ exact cycles), diurnal runs evaluate the **16-point midpoint wave-phase-averaged capture efficiency** at every diurnal timestamp $t$. Across a 24-hour stationary sea-state window $(H_s, T_p, \zeta)$, $\Theta_{\max}$ is constant and passed via scalar `ParamIdx.THETA_MAX_RAD`:
-  $$\bar{\eta}_{\text{capture}}(\Theta_{\max}, \theta_{\text{bias}}, C) = \frac{1}{16}\sum_{k=0}^{15} \eta_{\text{capture}}\!\left(\theta_{\text{bias}} + \Theta_{\max}\sin\!\left(-\frac{\pi}{2} + \frac{(k + 0.5)\pi}{16}\right),\; C\right)$$
+  Because ocean wave periods $T_p \in [4, 16]\text{ s}$ are two orders of magnitude faster than Stage-1 thermal inertia ($\tau_{\text{th}} \sim 10^3\text{ s}$) and would alias if sampled pointwise at $\Delta t = 60\text{ s}$ (e.g., $60\text{ s} / 10\text{ s} = 6$ exact cycles), diurnal runs evaluate the **256-point uniform midpoint wave-phase-averaged capture efficiency** ($N_\varphi = 256$, `WAVE_PHASE_QUADRATURE_POINTS`):
+  $$\bar{\eta}_{\text{capture}}(\Theta_{\max}, \theta_{\text{bias}}, C) = \frac{1}{256}\sum_{k=0}^{255} \eta_{\text{capture}}\!\left(\theta_{\text{bias}} + \Theta_{\max}\sin\!\left(-\frac{\pi}{2} + \frac{(k + 0.5)\pi}{256}\right),\; C\right)$$
+  *(Empirically verified across 2,305 worst-case corner and dense off-axis stress points spanning $C \in [1.0, 15.0]$, $\Theta_{\max} \in [0.0, 0.785]\text{ rad}$, $\theta_{\text{bias}} \in [0.0, \pi/2]$, and $\sigma_{\text{beam}} \in [0.005, 0.25]\text{ rad}$: max absolute error vs. 4,096-point reference is **$8.02 \times 10^{-6} \ll 10^{-4}$**, whereas 16 points incurred `5.16e-2` error. Across a 24-hour stationary sea-state window $(H_s, T_p, \zeta)$, $\Theta_{\max}$ is constant via `ParamIdx.THETA_MAX_RAD`; in `DIURNAL_TRACKING` mode [`mode = 0`, $\theta_{\text{bias}} = 0$], $\bar{\eta}_{\text{capture}}(\Theta_{\max}, 0, C)$ is constant over the entire day and evaluated **once per concentration** prior to time stepping.)*
   Meanwhile `integrate_wave_optics_mojo` evaluates instantaneous $\eta_{\text{capture}}(\theta_{\text{err}}, C)$ across arbitrary tilt time series for optical diagnostics and wave-tilt sensitivity plots.
 - **Net Absorbed Thermal Power in Stage 1 ($\dot{Q}_{\text{solar}}$):**
   $$\dot{Q}_{\text{solar}}(t) = A_{\text{ap}} \cdot \tau_{\text{clean}} \cdot \tau_{\text{spray}} \cdot \alpha_{\text{vol}} \left[ \text{DNI}(t) \cos\theta_{\text{inc}}(t) \, \bar{\eta}_{\text{capture}}\big(\Theta_{\max}, \theta_{\text{bias}}(t), C\big) + \frac{\text{DHI}(t)}{C} \right]$$
@@ -187,7 +189,8 @@ Integrate the **extensive conserved state vector** $\mathbf{y}(t) = \big[M_{\tex
 At each quasi-steady cascade evaluation given Stage-1 state $(T_{K,1}, s_1)$:
 - **Activation & Feasibility Contract (No Arbitrary Deadband):**
   - If $T_{K,1} \le T_{K,\text{sea}} + \text{BPE}(T_{K,1}, s_1)$ (i.e., $T_{v,1} \le T_{K,\text{sea}}$) or no strictly monotonic positive-flux solution ($T_{v,i-1} > T_{K,i}$ for $i = 2 \dots N$, $T_{v,N} > T_{K,\text{sea}}$, $\dot{m}_{d,i} > 0$) exists due to cumulative $\sum \text{BPE}_i$ choking, return $\dot{m}_{d,1\dots N} = 0$, $\dot{m}_f = \dot{m}_{b,1\dots N} = 0$, $\dot{Q}_{\text{hull}} = 0$, and status code **`1` (`DORMANT_OR_BPE_CHOKED`)**.
-  - If any stage salinity exceeds the valid correlation ceiling ($s_i > 0.120\text{ kg/kg}$) or nonlinear root-finding fails to converge on an otherwise feasible thermal span, return status code **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** and propagate a hard numerical fault alert to the caller/UI.
+  - If any stage temperature or salinity exits the valid correlation domain ($T_{K,i} \notin [278.15, 408.15]\text{ K}$ or $s_i \notin [0.0, 0.120]\text{ kg/kg}$) or nonlinear root-finding fails to converge on an otherwise feasible thermal span, return status code **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** and propagate a hard numerical fault alert to the caller/UI.
+  - **Time-Integration Stability & Per-Step Verification Guardrails:** To preserve numerical stability across high-power / small-holdup operating corners (e.g., large $A_{\text{ap}}$ with $M_1 = 1.0\text{ kg}$), fixed-step diurnal integrators MUST advance using internal substeps of $\Delta t_{\text{sub}} \le 10.0\text{ s}$ (or adaptive RK45 error control matching `rtol=1e-7, atol=1e-9`). Milestone 2 V&V tests MUST verify per-step active-stage mass/salt conservation ($< 10^{-6}$) and strict temperature monotonicity ($T_{K,1} > T_{K,2} > \dots > T_{K,N} > T_{K,\text{sea}}$) on every active step in addition to integrated 24-hour residuals.
   - **Whole-Run Status Aggregation Precedence (24-Hour Diurnal Integration):** Across all timesteps of a diurnal run, per-step status codes reduce deterministically to the run-level summary `SOLVER_STATUS_CODE`, the integer return value of `solve_diurnal_med_mojo`, and each cell's `SweepPlaneIdx.CELL_STATUS_CODE` using strict precedence:
     1. **`-1` (`INFEASIBLE_OR_NONCONVERGED`)** if **any** step returns `-1`;
     2. else **`0` (`OK`)** if **at least one** step is active (`0`);
@@ -233,16 +236,18 @@ To power the Stage Cascade Waterfall (Tab 2) and Exergy Losses breakdown (Tab 3)
    - Exact closed thermal allocation of absorbed solar energy $Q_{\text{solar,total}}$:
      $$Q_{\text{solar,total}} = Q_{\text{loss},1,\text{total}} + Q_{\text{hull,total}} + \Delta H_{\text{streams,net}} + \Delta H_1$$
      where $Q_{\text{loss},1,\text{total}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{loss},1}\,dt$ (`Q_LOSS_1_TOTAL_J`), $Q_{\text{hull,total}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{hull}}\,dt$ (`Q_HULL_TOTAL_J`), and $\Delta H_{\text{streams,net}} = \int_0^{T_{\text{day}}}\big[\sum_{i=1}^N \dot{m}_{d,i} h_{f,w}(T_{v,i}) + \dot{m}_{b,N} h_{\text{sw}}(T_{K,N}, s_N) - \dot{m}_f h_{\text{sw}}(T_{K,\text{feed}}, s_{\text{sea}})\big]\,dt$.
-3. **Closed Second-Law Thermal Exergy Balance (Dead State $T_0 = T_{K,\text{sea}}, s_0 = s_{\text{sea}}$):**
+3. **Second-Law Reference Diagnostics (Dead State $T_0 = T_{K,\text{sea}}, s_0 = s_{\text{sea}}$):**
+   Because this Level-1 model tracks Stage-1 extensive enthalpy and salt holdup without resolving full chemical-potential exergy of transient internal storage or exiting liquid streams, Second-Law telemetry reports **exact, explicitly scoped reference diagnostics** rather than claiming an unclosed exergy-destruction closure:
    - Thermal exergy delivered to Stage 1 (`EXERGY_THERMAL_IN_TOTAL_J`):
      $$\Xi_{\text{in}} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{solar}}(t)\,\max\!\left(0.0,\; 1.0 - \frac{T_{K,\text{sea}}}{T_{K,1}(t)}\right)dt \quad [\text{J}]$$
    - Stage-1 receiver heat-loss exergy:
      $$\Xi_{\text{loss},1} = \int_0^{T_{\text{day}}} \dot{Q}_{\text{loss},1}(t)\,\max\!\left(0.0,\; 1.0 - \frac{T_{K,\text{sea}}}{T_{K,1}(t)}\right)dt \quad [\text{J}]$$
-   - Reversible isothermal minimum separation work per kg pure distillate at recovery $R_w$, integrated analytically from the Sharqawy $\text{BPE}$ Clausius–Clapeyron relation $\frac{h_{fg,w}(T_{K,\text{sea}})}{T_{K,\text{sea}}}\,\frac{1}{R_w}\int_0^{R_w}\text{BPE}\!\left(T_{K,\text{sea}}, \frac{s_{\text{sea}}}{1 - r}\right)dr$:
+   - Steady-recovery reversible isothermal minimum separation benchmark $W_{\text{rev,bench}} = M_{d,\text{total}}\,w_{\min,\text{sep}}(T_{K,\text{sea}}, s_{\text{sea}}, R_w)$, where $w_{\min,\text{sep}}$ is integrated analytically from the Sharqawy $\text{BPE}$ Clausius–Clapeyron relation $\frac{h_{fg,w}(T_{K,\text{sea}})}{T_{K,\text{sea}}}\,\frac{1}{R_w}\int_0^{R_w}\text{BPE}\!\left(T_{K,\text{sea}}, \frac{s_{\text{sea}}}{1 - r}\right)dr$:
      $$w_{\min,\text{sep}}(T_{K,\text{sea}}, s_{\text{sea}}, R_w) = \frac{h_{fg,w}(T_{K,\text{sea}})}{T_{K,\text{sea}}}\left[\frac{A(T_{C,\text{sea}})\,s_{\text{sea}}^2}{1 - R_w} + B(T_{C,\text{sea}})\,s_{\text{sea}}\,\frac{-\ln(1 - R_w)}{R_w}\right] \quad [\text{J/kg}]$$
      *(Reference checkpoints: $3,423.44\text{ J/kg}$ [$0.9493\text{ kWh/m}^3$] at $20.0^\circ\text{C}, s_{\text{sea}}=0.035, R_w=0.45$; $3,664.20\text{ J/kg}$ [$1.0160\text{ kWh/m}^3$] at $25.0^\circ\text{C}, s_{\text{sea}}=0.035, R_w=0.50$.)*
-   - Total internal cascade + hull condenser exergy destruction (BPE irreversibility, finite-$\Delta T$ heat transfer, brine discharge, and mixing):
-     $$\Xi_{\text{dest}} = \max\!\Big(0.0,\; \Xi_{\text{in}} - \Xi_{\text{loss},1} - M_{d,\text{total}}\,w_{\min,\text{sep}}\Big) \quad [\text{J}]$$
+   - **Signed Unallocated Second-Law Remainder (NOT pure exergy destruction, NO `max(0, ...)` clamp):**
+     $$\Xi_{\text{unalloc}} = \Xi_{\text{in}} - \Xi_{\text{loss},1} - W_{\text{rev,bench}} \quad [\text{J}]$$
+     $\Xi_{\text{unalloc}}$ explicitly lumps internal cascade/condenser irreversibility, warm distillate and brine exit stream exergy, and transient Stage-1 stored thermal + chemical exergy change $\Delta B_1$ (verified by `TV-LIM-3D`, where idle sub-threshold warming stores $\Xi_{\text{in}} = B_{\text{stored}} = 3.27244\text{ J}$ with zero destruction).
 
 ---
 
@@ -276,9 +281,18 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
 | **`TV-OPT-2C`** | `15.0` | `0.06671615` (`3.823°`) | `0.09500042` (`5.443°`) | `0.07864960` | `0.07864388` | $1\text{-}\sigma\sqrt{2}$ outside 15x cone ($\frac{1}{2}\operatorname{erfc}(1.0)$) |
 | **`TV-OPT-2D`** | `15.0` | `0.06671615` (`3.823°`) | `0.13962634` (`8.000°`) | `0.00013343` | `0.00013341` | Severe over-focused focal spill in rough swell |
 
+**`TV-OPT-2E` (High-Amplitude & Narrow-Beam Wave-Phase Quadrature Convergence, `atol = 1e-4` vs. 4,096-point reference):**
+
+| Test ID | Tracking Mode | $C$ | $\Theta_{\max}$ ($\text{rad}$) | $\theta_{\text{bias}}$ ($\text{rad}$) | $\sigma_{\text{beam}}$ ($\text{rad}$) | Converged $\bar{\eta}_{\text{capture}}$ (`N=4096`) | Physical Regime |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`TV-OPT-2E-1`** | `diurnal_tracking` | `15.0` | `0.51302880` | `0.0000` | `0.020` | `0.08308828` | Resonant swell ($H_s=5\text{ m}, T_p=14\text{ s}, \zeta=0.05$) |
+| **`TV-OPT-2E-2`** | `fixed_zenith` | `15.0` | `0.51302880` | `0.3500` | `0.020` | `0.11636878` | Off-axis zenith bias swept by resonant swell |
+| **`TV-OPT-2E-3`** | `fixed_zenith` | `15.0` | `0.78500000` | `0.3500` | `0.005` | `0.06060889` | Worst-case narrow-beam / max-tilt domain corner |
+
 ### 5.3 Vector Suite 3: Thermodynamic Conservation, BPE Choking & Diurnal Parity
 
-1. **`TV-LIM-3A` (Single-Stage Latent Ceiling):**
+1. **`TV-LIM-3A` (Single-Stage Latent Ceiling — Prescribed-Temperature Stage-1 Control Volume):**
+   - *Scope Note:* Evaluates the steady-state Stage-1 control-volume mass/salt/energy balance at prescribed $T_{K,1} = 373.15\text{ K}$ ($s_1 = s_{\text{feed}} / (1 - R_w) = 0.070\text{ kg/kg}$). Closing an end-to-end single-stage hull rejection to a $25.0^\circ\text{C}$ ($298.15\text{ K}$) sea requires $\dot{Q}_{\text{hull}} = 790.511761\text{ W}$ (i.e., $(UA)_{\text{hull}} = 10.702728\text{ W/K}$).
    - Inputs: $N = 1$, steady absorbed thermal power $\dot{Q}_{\text{net}} = 1000.0\text{ W}$ ($A_{\text{ap}} = 1.0\text{ m}^2$, losses disabled: $U_{\text{win}} = 0.0, (UA)_{\text{shell}} = 0.0$), feed at $T_{\text{feed}} = 298.15\text{ K}$ ($25.0^\circ\text{C}$), $s_{\text{feed}} = 0.035\text{ kg/kg}$, Recovery Ratio $R_w = \dot{m}_{d,1}/\dot{m}_f = 0.50$ ($s_1 = 0.070\text{ kg/kg}$).
    - Hard upper bound (regeneratively preheated $100^\circ\text{C}$ latent limit): $\dot{m}_{d,1} < \frac{1000.0}{2,256,596} \times 3600 = \mathbf{1.59532\text{ kg/hr/m}^2}$.
    - Exact unpreheated steady balance at $T_{K,1} = 373.15\text{ K}$ ($100.0^\circ\text{C}$, $T_{v,1} = 372.01076960\text{ K}$): $\dot{m}_{d,1} = \mathbf{1.25824941\text{ kg/hr/m}^2} \in [1.255,\; 1.270]\text{ kg/hr/m}^2$ and control-volume residual $|\dot{Q}_{\text{net}} + \dot{m}_f h_{\text{sw}}(T_{\text{feed}}, s_f) - \dot{m}_{d,1} h_v - \dot{m}_{b,1} h_{\text{sw}}(T_{K,1}, s_1)| / \dot{Q}_{\text{net}} < 10^{-10}$.
@@ -292,10 +306,10 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
      - **$N = 12$ (Thermodynamically Choked):** cumulative $\sum_{i=1}^{12} \text{BPE}_i > 4.0\text{ K}$ ($\approx 5.17\text{ K}$ along the concentrating brine path), so no monotonic positive-flux solution exists; assert $\dot{m}_{d,\text{total}} = 0.0\text{ kg/s}$ and `status = 1` (`DORMANT_OR_BPE_CHOKED`).
    - **Sub-Threshold Shutdown Check:** At $T_{K,1} = 293.35\text{ K}$ ($20.2^\circ\text{C}$), $s_1 = 0.035\text{ kg/kg}$, $T_{K,\text{sea}} = 293.15\text{ K}$: $\text{BPE}(293.35, 0.035) = 0.29777645\text{ K} \implies T_{v,1} = 293.05222355\text{ K} < T_{K,\text{sea}}$. Assert $\dot{m}_{d,1\dots N} = 0.0\text{ kg/s}$ and `status = 1` (`DORMANT_OR_BPE_CHOKED`) for all $N \in [1, 12]$.
 
-3. **`TV-PAR-3C` (24-Hr Dynamic Diurnal Conservation, Step Convergence & Mojo AVX2 Parity):**
-   - **Frozen Diurnal Grid & Initial Conditions:** $t \in [0, 86400]\text{ s}$, $\Delta t = 60.0\text{ s}$ ($K = 1441$ samples); $T_{K,1}(0) = T_{K,\text{sea}}$, $s_1(0) = s_{\text{sea}} = 0.035\text{ kg/kg}$, $M_{\text{salt},1}(0) = M_1 s_{\text{sea}}$, $H_1(0) = M_1 h_{\text{sw}}(T_{K,\text{sea}}, s_{\text{sea}})$.
-   - **Shared Compact Spar-Buoy Geometry Defaults (unless overridden by preset):** $A_{\text{ap}} = 2.0\text{ m}^2$, $A_{\text{wall}} = 0.020\text{ m}^2$ ($\sim 16\text{ cm}$ internal opaque stage bulkhead), $A_{\text{hull}} = 0.050\text{ m}^2$, $M_1 = 12.0\text{ kg}$, $R_w = 0.45$, $\tau_{\text{clean}} = 0.92$, $\alpha_{\text{vol}} = 0.96$, $\sigma_{\text{beam}} = 0.020\text{ rad}$, $T_{n,\text{pitch}} = 14.0\text{ s}$, $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, $(UA)_{\text{shell}} = 0.80\text{ W/K}$, $U_{\text{hull},0} = 2500.0\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1200.0\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$, `optical_tracking_mode = 0` (`diurnal_tracking`), latitude $\phi_{\text{lat}} = 32.7157^\circ$ ($0.570997\text{ rad}$), $d_{\text{year}} = 172$ (summer solstice).
-   - **Frozen 4-Preset Parameter Table:**
+3. **`TV-PAR-3C` (24-Hr Dynamic Diurnal Conservation, Step Convergence, Tracking Contrast & Mojo AVX2 Parity):**
+   - **Frozen Diurnal Grid, Forcing Interpolation & Initial Conditions:** $t \in [0, 86400]\text{ s}$, $\Delta t = 60.0\text{ s}$ ($K = 1441$ samples); $T_{K,1}(0) = T_{K,\text{sea}}$, $s_1(0) = s_{\text{sea}} = 0.035\text{ kg/kg}$, $M_{\text{salt},1}(0) = M_1 s_{\text{sea}}$, $H_1(0) = M_1 h_{\text{sw}}(T_{K,\text{sea}}, s_{\text{sea}})$. All internal ODE substeps ($t + c_s \Delta t$ in both Python `solve_ivp` and Mojo RK4/RK45) MUST evaluate `(dni_w_m2, dhi_w_m2, solar_zenith_rad)` via **piecewise-linear interpolation on the discrete length-$K$ forcing arrays (`time_s`)**, guaranteeing identical forcing across FFI.
+   - **Shared Compact Spar-Buoy Geometry Defaults (unless overridden by preset):** $A_{\text{ap}} = 2.0\text{ m}^2$, $A_{\text{wall}} = 0.020\text{ m}^2$ ($\sim 16\text{ cm}$ internal opaque stage bulkhead), $A_{\text{hull}} = 0.050\text{ m}^2$, $M_1 = 12.0\text{ kg}$, $R_w = 0.45$, $\tau_{\text{clean}} = 0.92$, $\alpha_{\text{vol}} = 0.96$, $\sigma_{\text{beam}} = 0.020\text{ rad}$, $T_{n,\text{pitch}} = 14.0\text{ s}$, $U_{\text{win}} = 6.0\text{ W/(m}^2\cdot\text{K)}$, $(UA)_{\text{shell}} = 0.80\text{ W/K}$, $U_{\text{hull},0} = 2500.0\text{ W/(m}^2\cdot\text{K)}$, $k_{\text{wave}} = 1200.0\text{ W/(m}^2\cdot\text{K}\cdot(\text{m/s})^{0.8})$, `optical_tracking_mode = 0` (`diurnal_tracking` — *Idealized Diurnal-Tracking Upper Bound*), latitude $\phi_{\text{lat}} = 32.7157^\circ$ ($0.570997\text{ rad}$), $d_{\text{year}} = 172$ (summer solstice).
+   - **Frozen 4-Preset Parameter Table (`mode = 0`, Idealized Diurnal-Tracking Upper Bound):**
 
 | Preset Name | $\text{DNI}_{\text{peak}}$ ($\text{W/m}^2$) | $\text{DHI}_{\text{peak}}$ ($\text{W/m}^2$) | $C$ | $N$ | $U_{\text{wall}}$ ($\text{W/m}^2\text{K}$) | $H_s$ ($\text{m}$) | $T_p$ ($\text{s}$) | $\zeta$ | $\tau_{\text{spray}}$ | $T_{K,\text{sea}}$ ($\text{K}$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -304,11 +318,17 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
 | *Rough Swell ($H_s = 3\text{ m}$)* | `850.0` | `140.0` | `5.0` | `6` | `5200.0` (Dropwise) | `3.0` | `12.5` | `0.20` | `0.80` | `291.15` |
 | *Over-Focused Tilt Miss* | `950.0` | `110.0` | `15.0` | `8` | `5200.0` (Dropwise) | `3.0` | `13.0` | `0.10` | `0.90` | `293.15` |
 
-   *(Verified physical regimes at these frozen defaults: San Diego Clear Summer reaches $T_{1,\text{peak}} \approx 67.9^\circ\text{C}$, $M_d \approx 64.6\text{ kg}$, $\text{GOR} \approx 3.16$; Coastal Marine Layer reaches $39.4^\circ\text{C}$, $14.1\text{ kg}$; Rough Swell maintains full `5x` lock with $\Theta_{\max} = 4.30^\circ < 11.54^\circ$, reaching $57.2^\circ\text{C}$, $52.5\text{ kg}$; Over-Focused Tilt Miss drives $\Theta_{\max} = 7.63^\circ > \theta_{\text{accept}}(15\text{x}) = 3.82^\circ$, spilling $66\%$ of beam flux [$\bar{\eta} = 0.340$] and dropping yield to $31.1\text{ kg}$ at $46.2^\circ\text{C}$.)*
-
+   *(Informational reference targets at frozen defaults: San Diego Clear Summer `~64.8 kg`, `~46.12 MJ` absorbed solar, $T_{1,\text{peak}} \approx 68.0^\circ\text{C}$, $\text{GOR} \approx 3.17$; Coastal Marine Layer `~14.1 kg`, $39.4^\circ\text{C}$; Rough Swell `~52.6 kg`, $57.2^\circ\text{C}$ [maintains `5x` lock with $\Theta_{\max}=4.30^\circ < 11.54^\circ$]; Over-Focused Tilt Miss `~31.2 kg`, $46.2^\circ\text{C}$ [$\Theta_{\max}=7.63^\circ > 3.82^\circ$, $\bar{\eta}=0.340$].)*
+   - **Mandatory Optical Tracking Mode Contrast (`mode = 0` vs `mode = 1`):** Evaluating *San Diego Clear Summer* under stationary vertical `FIXED_ZENITH` (`optical_tracking_mode = 1`) MUST produce a sharply reduced absorbed solar energy (`~6.77 MJ/day` vs `~46.12 MJ/day`) and daily yield (`~9.82 kg/day` vs `~64.81 kg/day`), confirming solar-zenith off-axis truncation outside $\theta_{\text{accept}}(5\text{x}) = 11.54^\circ$.
    - **Mandatory Assertions Across All Four Presets:**
-     - Integrated 24-hour water mass residual $\varepsilon_{\text{mass}} < 10^{-6}$.
-     - Integrated 24-hour salt mass residual $\varepsilon_{\text{salt}} < 10^{-6}$.
-     - Integrated 24-hour whole-system First-Law thermal energy residual $\varepsilon_{\text{energy}} < 10^{-5}$.
+     - Per-step active-stage mass/salt conservation ($< 10^{-6}$) and strict temperature monotonicity ($T_{K,1} > \dots > T_{K,N} > T_{K,\text{sea}}$).
+     - Integrated 24-hour water mass residual $\varepsilon_{\text{mass}} < 10^{-6}$, salt mass residual $\varepsilon_{\text{salt}} < 10^{-6}$, and whole-system First-Law thermal energy residual $\varepsilon_{\text{energy}} < 10^{-5}$.
      - **Step-Halving Convergence:** Integrating with $\Delta t = 60.0\text{ s}$ ($K = 1441$) vs $\Delta t = 30.0\text{ s}$ ($K = 2881$) agrees within relative tolerance $10^{-4}$ on total freshwater mass $M_{d,\text{total}}\;[\text{kg}]$.
      - **Python ↔ Mojo AVX2 Parity (Milestone 2.5):** Relative discrepancy between Python (`scipy.integrate.solve_ivp`, `RK45`, `rtol=1e-7, atol=1e-9`) and Mojo (`solve_diurnal_med_mojo` in `tribikos_kernels.so`) $< 10^{-5}$ on pure-SI `M_distillate_total_kg`, `GOR`, and `T_K_1_peak`.
+
+4. **`TV-LIM-3D` (Idle Sub-Threshold Warming & Stored Thermal Exergy Counterexample):**
+   - Inputs: $T_{K,\text{sea}} = T_{K,1}(0) = 293.15\text{ K}$, $s_1(0) = s_{\text{sea}} = 0.035\text{ kg/kg}$, $M_1 = 12.0\text{ kg}$, $U_{\text{win}} = 0.0$, $(UA)_{\text{shell}} = 0.0$, and slow steady solar heat input totaling $Q_{\text{solar,total}} = 9,597.481087\text{ J}$ warming Stage 1 from $293.15\text{ K}$ to $293.35\text{ K}$ (strictly below the boiling threshold $293.15 + \text{BPE}(293.35, 0.035) = 293.447776\text{ K}$).
+   - Mandatory Assertions:
+     - Zero distillation and dormant status: $M_{d,\text{total}} = 0.0\text{ kg}$, `SOLVER_STATUS_CODE == 1` (`DORMANT_OR_BPE_CHOKED`), $\varepsilon_{\text{mass}} = 0$, $\varepsilon_{\text{salt}} = 0$, $\varepsilon_{\text{energy}} < 10^{-10}$.
+     - Exact First-Law storage: $\Delta H_1 = Q_{\text{solar,total}} = \mathbf{9,597.481087\text{ J}}$ (`rtol = 1e-6`).
+     - Exact Second-Law stored thermal exergy: $\Xi_{\text{in}} = B_{\text{stored}} = M_1 \int_{293.15}^{293.35} c_{p,\text{sw}}(T, 0.035)(1 - 293.15/T)\,dT = \mathbf{3.272437\text{ J}}$ (`rtol = 1e-4`), proving `EXERGY_THERMAL_IN_TOTAL_J` equals stored thermal exergy rather than claimed exergy destruction.

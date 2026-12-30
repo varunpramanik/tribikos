@@ -81,7 +81,7 @@ Before writing or modifying any `.mojo` file, read `.agents/skills/modular-skill
   - `PythonModuleBuilder.def_function` supports **at most 6 `PythonObject` arguments** — pack scalar configs into `params_f64` (`ParamIdx`, length `20`) and flattened forcing into `forcing_f64` (`4 * K`).
   - Borrow 1-D C-contiguous little-endian `np.dtype('<f8')` buffers zero-copy via `std.python.numpy.from_numpy_array[DType.float64]`. For mutable outputs, bind `var out_mut = out_arr` locally and pin `_ = in_arr; _ = out_mut` past all pointer usage and `pthread_join` calls.
   - **100% Pure Base SI across FFI:** `K`, `Pa`, `kg`, `J`, `kg/s`, `kg_salt/kg_sw`. Never return `Liters`, `L/m²/day`, `°C`, or `g/kg` from Mojo; convert `kg -> L` strictly once at the API/UI display layer using `RHO_DISTILLATE_REF_KG_M3 = 998.2336`.
-  - Enforce all entry guards: writability, non-aliasing (`out_ptr != in_ptr`), exact lengths (`8*K + 86` via `telemetry_buffer_len(K)`, `5*n_stages*n_conc`), and integer checks (`|N - round(N)| < 1e-9` for `N in 1..12`; `|m - round(m)| < 1e-9` for tracking mode in `{0, 1}`).
+  - Enforce all entry guards **before any output write**: writability, full byte-range non-aliasing (`out_ptr + out_bytes <= in_ptr or in_ptr + in_bytes <= out_ptr`), `isfinite` inputs, strictly increasing `time_s`, exact lengths (`8*K + 86` via `telemetry_buffer_len(K)`, `5*n_stages*n_conc`), integer checks (`|N - round(N)| < 1e-9` for `N in 1..12`; `|m - round(m)| < 1e-9` for tracking mode in `{0, 1}`), and guaranteed `pthread_join` cleanup on partial thread-spawn failure.
 
 ---
 
@@ -95,7 +95,7 @@ Before writing or modifying any `.mojo` file, read `.agents/skills/modular-skill
 - **Conservative Dynamics & Cascade Robustness:**
   - Integrate extensive Stage-1 state `[M_salt_1, H_1]` with proportional total-recovery feed `m_dot_f = m_dot_d_total / R_w` (`R_w in [0.10, 0.65]`) and geometry-coupled receiver loss `A_abs(C) = A_ap / C` (`U_win = 6.0`, `UA_shell = 0.80`).
   - Solve the $N$-stage MED cascade with a **bracketed 1-D shooting/marching solver** (not unbracketed `scipy.optimize.root(hybr)`, which chatters near dawn/dusk threshold transitions).
-  - Apply 16-point wave-phase homogenization in diurnal runs, $M = 256$ clipped uniform midpoint ray quadrature (`[z_lo, z_hi]`) in `integrate_wave_optics_mojo`, and whole-run status precedence **`-1 > 0 > 1`**.
+  - Apply **256-point wave-phase homogenization** (`N_phi = 256`, evaluated once per $C$ in `diurnal_tracking`, $\sigma_{\text{beam}} \in [0.005, 0.25]\text{ rad}$, max error `8.02e-6 << 1e-4`), piecewise-linear forcing interpolation on internal ODE substeps ($\Delta t_{\text{sub}} \le 10\text{ s}$ or adaptive RK45), $M = 256$ clipped uniform midpoint ray quadrature (`[z_lo, z_hi]`) in `integrate_wave_optics_mojo`, and whole-run status precedence **`-1 > 0 > 1`**.
 
 ---
 
