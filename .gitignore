@@ -33,3 +33,6 @@ web/dist/
 # Local environment / secrets
 .env
 .env.*
+
+# Local agent skills (vendored / third-party)
+.agents/
