@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -1027,3 +1028,201 @@ def test_suite6_compact_2d_tradespace_sweep() -> None:
     assert set(np.unique(status_plane)).issubset({-1.0, 0.0, 1.0})
     # Multi-effect stage stacking increases yield from N=1 to N=6 at C=1.0
     assert md_plane[1, 0] > md_plane[0, 0]
+
+
+# ===========================================================================
+# Suite 7: Global Cascade Convergence, Trajectory Extrema & Pre-Solve Guards
+# ===========================================================================
+@pytest.mark.parametrize(
+    (
+        "label",
+        "n_stages",
+        "t_k_1",
+        "s_1",
+        "recovery_ratio",
+        "u_hull",
+        "exp_kg_hr",
+    ),
+    [
+        ("N6_50C_Rw10_hull125", 6, 323.15, 0.035, 0.10, 2500.0, 4.596925),
+        ("N12_80C_Rw45_hull125", 12, 353.15, 0.035, 0.45, 2500.0, 8.750833),
+        ("N6_50C_Rw10_hull25", 6, 323.15, 0.035, 0.10, 500.0, 2.298357),
+        (
+            "SanDiego_N12_1005",
+            12,
+            346.343060,
+            0.035473765,
+            0.45,
+            2500.0 + 1200.0 * math.pow(math.pi * 0.8 / 10.0, 0.8),
+            7.766160,
+        ),
+    ],
+)
+def test_suite7_cascade_cold_flat_warm_global_convergence(
+    label: str,
+    n_stages: int,
+    t_k_1: float,
+    s_1: float,
+    recovery_ratio: float,
+    u_hull: float,
+    exp_kg_hr: float,
+) -> None:
+    """Verify cold, flat, and warm starts converge identically (< 1e-11) on hard regimes."""
+    c_cold = solve_med_cascade(
+        t_k_1=t_k_1,
+        s_1=s_1,
+        n_stages=n_stages,
+        u_wall_w_m2_k=5200.0,
+        a_wall_m2=0.020,
+        u_hull_w_m2_k=u_hull,
+        a_hull_m2=0.050,
+        t_sea_k=293.15,
+        s_sea=0.035,
+        recovery_ratio=recovery_ratio,
+        warm_start=None,
+    )
+    c_flat = solve_med_cascade(
+        t_k_1=t_k_1,
+        s_1=s_1,
+        n_stages=n_stages,
+        u_wall_w_m2_k=5200.0,
+        a_wall_m2=0.020,
+        u_hull_w_m2_k=u_hull,
+        a_hull_m2=0.050,
+        t_sea_k=293.15,
+        s_sea=0.035,
+        recovery_ratio=recovery_ratio,
+        warm_start=([t_k_1] * n_stages, [s_1] * n_stages),
+    )
+    c_warm = solve_med_cascade(
+        t_k_1=t_k_1,
+        s_1=s_1,
+        n_stages=n_stages,
+        u_wall_w_m2_k=5200.0,
+        a_wall_m2=0.020,
+        u_hull_w_m2_k=u_hull,
+        a_hull_m2=0.050,
+        t_sea_k=293.15,
+        s_sea=0.035,
+        recovery_ratio=recovery_ratio,
+        warm_start=(list(c_cold.t_k_stages), list(c_cold.s_stages_kg_kg)),
+    )
+
+    assert c_cold.status is SolverStatusCode.OK, label
+    assert c_flat.status is SolverStatusCode.OK, label
+    assert c_warm.status is SolverStatusCode.OK, label
+    assert abs(c_cold.m_dot_distillate_total_kg_s - c_flat.m_dot_distillate_total_kg_s) < 1.0e-11
+    assert abs(c_cold.m_dot_distillate_total_kg_s - c_warm.m_dot_distillate_total_kg_s) < 1.0e-11
+    assert c_cold.m_dot_distillate_total_kg_s * 3600.0 == pytest.approx(exp_kg_hr, rel=1.0e-5)
+
+
+def test_suite7_small_recovery_10min_and_san_diego_n12_diurnal() -> None:
+    """Verify 10-min low-recovery run and San Diego N=12 run finish with zero faulted steps."""
+    cfg_10m = SimulationConfig(
+        aperture_area_m2=2.0,
+        concentration_ratio=5.0,
+        n_stages=6,
+        u_wall_w_m2_k=5200.0,
+        a_wall_m2=0.020,
+        u_hull_override_w_m2_k=2500.0,
+        a_hull_m2=0.050,
+        t_sea_k=293.15,
+        s_sea_kg_kg=0.035,
+        recovery_ratio=0.10,
+        holdup_mass_1_kg=1.0,
+        hs_m=0.0,
+    )
+    f_10m = DiurnalForcing(
+        time_s=np.linspace(0.0, 600.0, 11, dtype=_F8_LE),
+        dni_w_m2=np.full(11, 1000.0, dtype=_F8_LE),
+        dhi_w_m2=np.zeros(11, dtype=_F8_LE),
+        solar_zenith_rad=np.zeros(11, dtype=_F8_LE),
+    )
+    r_10m = solve_diurnal_med_python(cfg_10m, forcing=f_10m, integrator="rk45")
+    assert r_10m.summary.solver_status_code is SolverStatusCode.OK
+    assert not bool(np.any(r_10m.step_status_code == -1.0))
+    assert r_10m.summary.m_distillate_total_kg == pytest.approx(0.676571, rel=1.0e-4)
+    assert r_10m.summary.residual_energy < 1.0e-5
+
+    cfg_sd12 = get_preset("san_diego_clear_summer").model_copy(update={"n_stages": 12})
+    r_sd12 = solve_diurnal_med_python(cfg_sd12, dt_s=60.0, integrator="rk45")
+    assert r_sd12.summary.solver_status_code is SolverStatusCode.OK
+    assert not bool(np.any(r_sd12.step_status_code == -1.0))
+    assert r_sd12.summary.m_distillate_total_kg == pytest.approx(78.453179, rel=1.0e-4)
+    assert r_sd12.summary.residual_energy < 1.0e-5
+    _assert_telemetry_abi_roundtrip(r_sd12, 12)
+
+
+def test_suite7_coarse_vs_fine_accepted_trajectory_extrema_and_activity() -> None:
+    """Verify coarse dt=60s matches fine dt=0.25s on mid-interval peaks, margins & activity."""
+    cfg_hot = SimulationConfig(
+        aperture_area_m2=25.0,
+        concentration_ratio=3.0,
+        n_stages=1,
+        holdup_mass_1_kg=1.0,
+        u_win_w_m2_k=10.0,
+        ua_shell_w_k=50.0,
+        u_hull_override_w_m2_k=500.0,
+        a_hull_m2=0.010,
+        tau_clean=1.0,
+        tau_spray=1.0,
+        alpha_vol=1.0,
+        t_sea_k=310.0,
+        t_amb_k=280.0,
+        s_sea_kg_kg=0.035,
+        hs_m=0.0,
+    )
+
+    integrators: tuple[Literal["rk45", "rk4_substep"], ...] = ("rk45", "rk4_substep")
+    for dt in (60.0, 0.25):
+        n_pts = round(60.0 / dt) + 1
+        t_grid = np.linspace(0.0, 60.0, n_pts, dtype=_F8_LE)
+        forcing_hot = DiurnalForcing(
+            time_s=t_grid,
+            dni_w_m2=1428.0 * (1.0 - t_grid / 60.0),
+            dhi_w_m2=np.zeros(n_pts, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(n_pts, dtype=_F8_LE),
+        )
+        for integ in integrators:
+            res = solve_diurnal_med_python(cfg_hot, forcing=forcing_hot, integrator=integ)
+            assert res.summary.solver_status_code is SolverStatusCode.OK
+            assert res.summary.t_k_1_peak == pytest.approx(408.098, abs=0.01)
+            assert res.summary.min_scaling_margin_k == pytest.approx(-13.124, abs=0.02)
+            assert res.summary.m_distillate_total_kg == pytest.approx(0.01009326, rel=2.0e-4)
+
+    # Dormant-endpoints mid-interval active pulse: endpoints status=1, whole-run status=0 (OK)
+    cfg_dorm_ends = cfg_hot.model_copy(update={"u_win_w_m2_k": 30.0})
+    for dt in (60.0, 0.25):
+        n_pts = round(60.0 / dt) + 1
+        t_grid = np.linspace(0.0, 60.0, n_pts, dtype=_F8_LE)
+        forcing_short = DiurnalForcing(
+            time_s=t_grid,
+            dni_w_m2=1000.0 * (1.0 - t_grid / 60.0),
+            dhi_w_m2=np.zeros(n_pts, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(n_pts, dtype=_F8_LE),
+        )
+        for integ in integrators:
+            res = solve_diurnal_med_python(cfg_dorm_ends, forcing=forcing_short, integrator=integ)
+            assert float(res.step_status_code[0]) == 1.0
+            assert float(res.step_status_code[-1]) == 1.0
+            assert res.summary.solver_status_code is SolverStatusCode.OK
+            assert res.summary.m_distillate_total_kg == pytest.approx(0.00187991, rel=1.0e-3)
+
+
+def test_suite7_unified_presolve_parameter_validation() -> None:
+    """Verify solve_diurnal_med_python & sweep_tradespace_2d_python enforce FFI bounds up front."""
+    bad_wave = get_preset("over_focused_tilt_miss").model_copy(
+        update={"hs_m": 8.0, "tp_s": 14.0, "damping_zeta": 0.05}
+    )
+    with pytest.raises(ValueError, match="THETA_MAX_RAD"):
+        solve_diurnal_med_python(bad_wave)
+
+    with pytest.raises(ValueError, match="THETA_MAX_RAD"):
+        sweep_tradespace_2d_python(bad_wave, stages=[6], concentrations=[5.0])
+
+    base_cfg = get_preset("coastal_marine_layer")
+    with pytest.raises(ValidationError):
+        sweep_tradespace_2d_python(base_cfg, stages=[4], concentrations=[16.0])
+
+    with pytest.raises(ValidationError):
+        sweep_tradespace_2d_python(base_cfg, stages=[13], concentrations=[3.0])

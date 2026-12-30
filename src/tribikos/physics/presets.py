@@ -13,7 +13,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tribikos.physics.boiler import solve_diurnal_med_python
-from tribikos.physics.optics import DiurnalForcing, generate_diurnal_forcing
+from tribikos.physics.cascade import effective_hull_u_w_m2_k
+from tribikos.physics.optics import (
+    DiurnalForcing,
+    generate_diurnal_forcing,
+    max_pitch_amplitude_rad,
+)
 from tribikos.schemas import (
     SWEEP_PLANE_COUNT,
     U_WALL_DROPWISE_W_M2_K,
@@ -122,6 +127,40 @@ def sweep_tradespace_2d_python(
     if n_s < 1 or n_c < 1:
         raise ValueError("stages and concentrations must each contain at least 1 element")
 
+    # Validate every (N_stages, C) cell and derived FFI parameters up front
+    base_dict = base_config.model_dump()
+    cell_configs: list[list[SimulationConfig]] = []
+    for n_stage in stages:
+        row: list[SimulationConfig] = []
+        for conc in concentrations:
+            cell_cfg = SimulationConfig.model_validate(
+                {**base_dict, "n_stages": n_stage, "concentration_ratio": conc}
+            )
+            u_hull_eff = (
+                cell_cfg.u_hull_override_w_m2_k
+                if cell_cfg.u_hull_override_w_m2_k is not None
+                else effective_hull_u_w_m2_k(
+                    cell_cfg.hs_m,
+                    cell_cfg.tp_s,
+                    u_hull_0=cell_cfg.u_hull_0_w_m2_k,
+                    k_wave=cell_cfg.k_wave_hull,
+                )
+            )
+            theta_max_rad = (
+                cell_cfg.theta_max_override_rad
+                if cell_cfg.theta_max_override_rad is not None
+                else max_pitch_amplitude_rad(
+                    cell_cfg.hs_m,
+                    cell_cfg.tp_s,
+                    cell_cfg.damping_zeta,
+                    t_n_pitch_s=cell_cfg.t_n_pitch_s,
+                    rom=rom,
+                )
+            )
+            cell_cfg.to_params_f64(u_hull_eff=u_hull_eff, theta_max_rad=theta_max_rad)
+            row.append(cell_cfg)
+        cell_configs.append(row)
+
     shared_forcing = (
         forcing
         if forcing is not None
@@ -129,13 +168,10 @@ def sweep_tradespace_2d_python(
     )
     grid = np.empty((SWEEP_PLANE_COUNT, n_s, n_c), dtype=_F8_LE)
 
-    for i, n_stage in enumerate(stages):
-        for j, conc in enumerate(concentrations):
-            cell_cfg = base_config.model_copy(
-                update={"n_stages": int(n_stage), "concentration_ratio": float(conc)}
-            )
+    for i in range(n_s):
+        for j in range(n_c):
             res = solve_diurnal_med_python(
-                cell_cfg,
+                cell_configs[i][j],
                 forcing=shared_forcing,
                 rom=rom,
                 integrator=integrator,

@@ -4,9 +4,10 @@ Implements ``PHYSICS_SPEC.md`` §4.3 strictly in base SI units:
 - Wave-assisted submerged hull conductance ``U_hull(Hs, Tp)``.
 - Out-of-domain guard (``T_K in [278.15, 408.15] K``, ``s in [0.0, 0.120] kg/kg``)
   returning ``SolverStatusCode.INFEASIBLE_OR_NONCONVERGED (-1)``.
-- Exact ``N = 1`` analytical hull boundary and smooth feed-normalized affine
-  marching solver for ``N in 2..12`` without unbracketed Jacobian chatter near
-  dawn/dusk BPE-choking transitions.
+- Exact ``N = 1`` analytical hull boundary, conductance-weighted fast affine
+  fixed-point solver, and a pure-scalar globally convergent 1-D bracketed
+  forward-marching shooting fallback for ``N in 2..12`` (portable 1-to-1 to
+  Mojo 1.3+ in Milestone 2.5 with zero ``scipy`` dependency).
 - Prescribed-temperature Stage-1 steady control-volume solver for ``TV-LIM-3A``.
 """
 
@@ -29,6 +30,9 @@ _T_TRIAL_MIN_K: float = 260.0
 _T_TRIAL_MAX_K: float = 445.0
 _S_TRIAL_MIN_KG_KG: float = -1.0e-6
 _S_TRIAL_MAX_KG_KG: float = 0.155
+
+# Upper salinity cap for safe polynomial evaluation during intermediate shooting searches
+_S_SHOOT_POLY_MAX: float = 0.25
 
 
 def effective_hull_u_w_m2_k(
@@ -74,6 +78,7 @@ def _dormant_solution(
     s_1: float,
     t_sea_k: float,
     s_sea: float,
+    compute_scaling: bool = True,
 ) -> CascadeSolution:
     """Construct a zero-flow ``DORMANT_OR_BPE_CHOKED`` cascade result."""
     bpe_1 = bpe_sw(t_k_1, s_1)
@@ -84,11 +89,15 @@ def _dormant_solution(
     bpe_stages = (bpe_1,) + (bpe_sea,) * (n_stages - 1)
     t_v_stages = tuple(t_k_stages[i] - bpe_stages[i] for i in range(n_stages))
     zeros = (0.0,) * n_stages
-    scaling_stages = tuple(
-        evaluate_stage_scaling(
-            t_k_stages[i], s_stages[i], is_volumetric_stage1=(i == 0)
+    scaling_stages = (
+        tuple(
+            evaluate_stage_scaling(
+                t_k_stages[i], s_stages[i], is_volumetric_stage1=(i == 0)
+            )
+            for i in range(n_stages)
         )
-        for i in range(n_stages)
+        if compute_scaling
+        else ()
     )
     return CascadeSolution(
         status=SolverStatusCode.DORMANT_OR_BPE_CHOKED,
@@ -113,6 +122,7 @@ def _infeasible_solution(
     s_1: float,
     t_sea_k: float,
     s_sea: float,
+    compute_scaling: bool = True,
 ) -> CascadeSolution:
     """Construct a zero-flow ``INFEASIBLE_OR_NONCONVERGED (-1)`` cascade result."""
     t_k_safe = min(max(t_k_1, T_BRINE_MIN_K), T_BRINE_MAX_K) if math.isfinite(t_k_1) else t_sea_k
@@ -131,6 +141,7 @@ def _infeasible_solution(
         s_1=s_1_safe,
         t_sea_k=t_sea_safe,
         s_sea=s_sea_safe,
+        compute_scaling=compute_scaling,
     )
     return CascadeSolution(
         status=SolverStatusCode.INFEASIBLE_OR_NONCONVERGED,
@@ -235,6 +246,469 @@ def _compute_normalized_profile(
     return x, y, bpe, t_v, latent
 
 
+# ---------------------------------------------------------------------------
+# Pure-Scalar Globally Convergent 1-D Bracketed Forward-Marching Fallback
+# ---------------------------------------------------------------------------
+def _solve_stage_i_vapor_fraction(
+    t_k_i: float,
+    y_prev: float,
+    salt_flux: float,
+    e_in: float,
+    s_prev: float,
+) -> tuple[float, float, float, float, float] | None:
+    """Solve Stage ``i`` enthalpy balance for ``x_i in (0, y_prev)`` via guarded Newton.
+
+    Returns ``(x_i, y_i, s_i, bpe_i, latent_i)`` or ``None`` if no valid root exists.
+    """
+    if y_prev <= 1.0e-12:
+        return None
+    # Upper physical bound on x_i keeping s_i <= _S_SHOOT_POLY_MAX
+    y_min = max(1.0e-9, salt_flux / _S_SHOOT_POLY_MAX if salt_flux > 0.0 else 1.0e-9)
+    x_hi = y_prev - y_min
+    if x_hi <= 0.0:
+        return None
+
+    def stage_res(x_i: float) -> tuple[float, float, float, float, float, float]:
+        y_i = y_prev - x_i
+        s_i = salt_flux / y_i
+        bpe_i = bpe_sw(t_k_i, s_i)
+        t_v_i = t_k_i - bpe_i
+        h_l_i = h_sw(t_k_i, s_i)
+        lat_i = h_fg_w(t_v_i) + CP_VAPOR_J_PER_KG_K * bpe_i
+        h_v_i = h_f_w(t_v_i) + lat_i
+        f_val = x_i * h_v_i + y_i * h_l_i - e_in
+        df_dx = h_v_i - h_l_i
+        return f_val, df_dx, y_i, s_i, bpe_i, lat_i
+
+    f_lo, df_lo, _, _, _, _ = stage_res(0.0)
+    if f_lo >= 0.0:
+        # Even x_i = 0 over-predicts enthalpy (e.g. T_k_i > T_k_prev)
+        return None
+
+    # Tight linear initial estimate using s_prev properties
+    x_cur = -f_lo / max(df_lo, 1.0)
+    if x_cur <= 0.0:
+        x_cur = 0.5 * x_hi
+    elif x_cur >= x_hi:
+        x_cur = 0.9 * x_hi
+
+    lo = 0.0
+    hi = x_hi
+    f_hi, _, _, _, _, _ = stage_res(hi)
+    if f_hi < 0.0:
+        return None
+
+    for _ in range(30):
+        f_val, df_dx, y_i, s_i, bpe_i, lat_i = stage_res(x_cur)
+        if abs(f_val) <= 1.0e-12 * max(abs(e_in), 1.0e5):
+            return x_cur, y_i, s_i, bpe_i, lat_i
+        if f_val < 0.0:
+            lo = x_cur
+        else:
+            hi = x_cur
+        if hi - lo <= 1.0e-14 * max(1.0, hi):
+            return x_cur, y_i, s_i, bpe_i, lat_i
+
+        # Guarded Newton step falling back to bisection if outside (lo, hi)
+        if df_dx > 1.0:
+            x_cand = x_cur - f_val / df_dx
+            if lo < x_cand < hi:
+                x_cur = x_cand
+                continue
+        x_cur = 0.5 * (lo + hi)
+
+    f_val, _, y_i, s_i, bpe_i, lat_i = stage_res(x_cur)
+    if abs(f_val) <= 1.0e-8 * max(abs(e_in), 1.0e5):
+        return x_cur, y_i, s_i, bpe_i, lat_i
+    return None
+
+
+def _forward_march(
+    *,
+    m_dot_f: float,
+    x_1: float,
+    n_stages: int,
+    t_k_1: float,
+    s_1: float,
+    ua_wall: float,
+    t_floor_k: float,
+) -> tuple[
+    bool,
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]:
+    """March forward from Stage 1 to Stage ``N`` at trial ``(m_dot_f, x_1)``.
+
+    Returns ``(ok, x, y, t_k, s, bpe, t_v, latent)``. ``ok`` is ``False`` when
+    a stage temperature drops below ``t_floor_k`` or the stage balance cannot
+    stay inside ``y_i > 0``.
+    """
+    x = [0.0] * n_stages
+    y = [0.0] * n_stages
+    t_k = [0.0] * n_stages
+    s = [0.0] * n_stages
+    bpe = [0.0] * n_stages
+    t_v = [0.0] * n_stages
+    latent = [0.0] * n_stages
+
+    bpe_1 = bpe_sw(t_k_1, s_1)
+    t_v_1 = t_k_1 - bpe_1
+    lat_1 = h_fg_w(t_v_1) + CP_VAPOR_J_PER_KG_K * bpe_1
+    h_prev = h_sw(t_k_1, s_1)
+
+    x[0] = x_1
+    y[0] = 1.0 - x_1
+    t_k[0] = t_k_1
+    s[0] = s_1
+    bpe[0] = bpe_1
+    t_v[0] = t_v_1
+    latent[0] = lat_1
+
+    salt_flux = y[0] * s_1
+    inv_ua_wall = 1.0 / ua_wall
+
+    for i in range(1, n_stages):
+        t_k_i = t_v[i - 1] - m_dot_f * x[i - 1] * latent[i - 1] * inv_ua_wall
+        if not math.isfinite(t_k_i) or t_k_i <= t_floor_k:
+            return False, x, y, t_k, s, bpe, t_v, latent
+
+        e_in = y[i - 1] * h_prev + x[i - 1] * latent[i - 1]
+        solved = _solve_stage_i_vapor_fraction(t_k_i, y[i - 1], salt_flux, e_in, s[i - 1])
+        if solved is None:
+            return False, x, y, t_k, s, bpe, t_v, latent
+
+        x_i, y_i, s_i, bpe_i, lat_i = solved
+        t_v_i = t_k_i - bpe_i
+        x[i] = x_i
+        y[i] = y_i
+        t_k[i] = t_k_i
+        s[i] = s_i
+        bpe[i] = bpe_i
+        t_v[i] = t_v_i
+        latent[i] = lat_i
+        h_prev = h_sw(t_k_i, s_i)
+
+    return True, x, y, t_k, s, bpe, t_v, latent
+
+
+def _solve_inner_x1_for_feed(
+    *,
+    m_dot_f: float,
+    n_stages: int,
+    t_k_1: float,
+    s_1: float,
+    ua_wall: float,
+    t_sea_k: float,
+    recovery_ratio: float,
+) -> tuple[
+    int,
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]:
+    """Solve inner monotone root ``sum(x_i(x_1; m_dot_f)) == recovery_ratio`` for ``x_1``.
+
+    Returns ``(code, x, y, t_k, s, bpe, t_v, latent)`` where:
+    - ``code == 0``: unique root ``x_1 in (0, recovery_ratio)`` found.
+    - ``code == 1``: ``m_dot_f`` is too large (temperature drop hit floor or flashing >= R_w).
+    - ``code == -1``: infeasible even at ``m_dot_f == 0``.
+    """
+    t_floor = min(t_sea_k - 15.0, 260.0)
+    empty: list[float] = []
+
+    # Check lower endpoint x_1 -> 0+
+    x_lo = 1.0e-12
+    ok_lo, x_a, y_a, t_a, s_a, b_a, tv_a, lat_a = _forward_march(
+        m_dot_f=m_dot_f,
+        x_1=x_lo,
+        n_stages=n_stages,
+        t_k_1=t_k_1,
+        s_1=s_1,
+        ua_wall=ua_wall,
+        t_floor_k=t_floor,
+    )
+    if not ok_lo:
+        return (1 if m_dot_f > 0.0 else -1), empty, empty, empty, empty, empty, empty, empty
+
+    g_lo = sum(x_a) - recovery_ratio
+    if g_lo >= 0.0:
+        # Pure flashing already meets/exceeds R_w at x_1 -> 0+
+        return (1 if m_dot_f > 0.0 else -1), empty, empty, empty, empty, empty, empty, empty
+
+    # Find valid upper bracket x_hi <= recovery_ratio where sum(x) >= recovery_ratio
+    x_hi = recovery_ratio
+    ok_hi, x_b, y_b, t_b, s_b, b_b, tv_b, lat_b = _forward_march(
+        m_dot_f=m_dot_f,
+        x_1=x_hi,
+        n_stages=n_stages,
+        t_k_1=t_k_1,
+        s_1=s_1,
+        ua_wall=ua_wall,
+        t_floor_k=t_floor,
+    )
+    # If x_hi = R_w drops T_k below floor because m_dot_f * R_w is huge, shrink x_hi
+    if not ok_hi:
+        lo_s = x_lo
+        hi_s = x_hi
+        found_hi = False
+        for _ in range(50):
+            mid = 0.5 * (lo_s + hi_s)
+            ok_m, xm, ym, tm, sm, bm, tvm, latm = _forward_march(
+                m_dot_f=m_dot_f,
+                x_1=mid,
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                ua_wall=ua_wall,
+                t_floor_k=t_floor,
+            )
+            if not ok_m:
+                hi_s = mid
+            elif sum(xm) - recovery_ratio >= 0.0:
+                x_hi = mid
+                x_b, y_b, t_b, s_b, b_b, tv_b, lat_b = xm, ym, tm, sm, bm, tvm, latm
+                found_hi = True
+                break
+            else:
+                x_lo = mid
+                g_lo = sum(xm) - recovery_ratio
+                lo_s = mid
+        if not found_hi:
+            # Temperature collapsed before sum(x) could reach R_w -> m_dot_f too large
+            return 1, empty, empty, empty, empty, empty, empty, empty
+
+    g_hi = sum(x_b) - recovery_ratio
+    if g_hi < 0.0:
+        return 1, empty, empty, empty, empty, empty, empty, empty
+
+    # At m_dot_f == 0, if both bracket endpoints already have T_{v,N} <= T_sea,
+    # the zero-flow cascade is provably BPE-choked without running Illinois iterations.
+    if m_dot_f == 0.0 and tv_a[n_stages - 1] <= t_sea_k and tv_b[n_stages - 1] <= t_sea_k:
+        return 0, x_b, y_b, t_b, s_b, b_b, tv_b, lat_b
+
+    # Illinois / safeguarded secant-bisection on [x_lo, x_hi]
+    fa = g_lo
+    fb = g_hi
+    a = x_lo
+    b = x_hi
+    x_best, y_best, t_best, s_best, b_best, tv_best, lat_best = (
+        x_b,
+        y_b,
+        t_b,
+        s_b,
+        b_b,
+        tv_b,
+        lat_b,
+    )
+
+    for it in range(80):
+        if abs(fb - fa) > 1.0e-15 and it % 4 != 3:
+            c = b - fb * (b - a) / (fb - fa)
+            if not (a + 1.0e-6 * (b - a) < c < b - 1.0e-6 * (b - a)):
+                c = 0.5 * (a + b)
+        else:
+            c = 0.5 * (a + b)
+
+        ok_c, xc, yc, tc, sc, bc, tvc, latc = _forward_march(
+            m_dot_f=m_dot_f,
+            x_1=c,
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            ua_wall=ua_wall,
+            t_floor_k=t_floor,
+        )
+        if not ok_c:
+            b = c
+            continue
+
+        fc = sum(xc) - recovery_ratio
+        x_best, y_best, t_best, s_best, b_best, tv_best, lat_best = (
+            xc,
+            yc,
+            tc,
+            sc,
+            bc,
+            tvc,
+            latc,
+        )
+        if abs(fc) <= 1.0e-13 or (b - a) <= 1.0e-14 * max(1.0, b):
+            return 0, x_best, y_best, t_best, s_best, b_best, tv_best, lat_best
+
+        if fc < 0.0:
+            a = c
+            fa = fc
+            fb *= 0.5
+        else:
+            b = c
+            fb = fc
+            fa *= 0.5
+
+    return 0, x_best, y_best, t_best, s_best, b_best, tv_best, lat_best
+
+
+def _solve_cascade_bracketed_shooting(
+    *,
+    t_k_1: float,
+    s_1: float,
+    n_stages: int,
+    ua_wall: float,
+    ua_hull: float,
+    t_sea_k: float,
+    recovery_ratio: float,
+) -> tuple[
+    int,
+    float,
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+]:
+    """Globally convergent pure-scalar 1-D bracketed shooting solver for ``N >= 2``.
+
+    Returns ``(code, m_dot_f, x, y, t_k, s, bpe, t_v, latent)`` where:
+    - ``code == 0``: converged positive-flux root ``m_dot_f > 0``.
+    - ``code == 1``: provably BPE-choked (``T_{v,N}(0+) <= T_sea``).
+    - ``code == -1``: infeasible / failed to bracket.
+    """
+    empty: list[float] = []
+    inv_ua_hull = 1.0 / ua_hull
+
+    # 1. Exact thermodynamic choking test at m_dot_f = 0+
+    c0, x0, y0, t0, s0, b0, tv0, lat0 = _solve_inner_x1_for_feed(
+        m_dot_f=0.0,
+        n_stages=n_stages,
+        t_k_1=t_k_1,
+        s_1=s_1,
+        ua_wall=ua_wall,
+        t_sea_k=t_sea_k,
+        recovery_ratio=recovery_ratio,
+    )
+    if c0 != 0:
+        return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
+
+    h0 = tv0[n_stages - 1] - t_sea_k
+    if h0 <= 0.0 or any(ti <= t_sea_k for ti in t0):
+        return 1, 0.0, empty, empty, empty, empty, empty, empty, empty
+
+    # 2. Bracket outer monotone hull residual H(m_dot_f) = (T_{v,N} - T_sea) - Q_hull / UA_hull
+    dt_total = t_k_1 - t_sea_k
+    r_th_total = (float(n_stages - 1) / ua_wall) + inv_ua_hull
+    avg_x = recovery_ratio / float(n_stages)
+    m_lo = 0.0
+    h_lo = h0
+
+    m_hi = max(1.0e-9, (h0 / (avg_x * 2.2e6 * r_th_total)) * 1.5)
+    m_hi_cap = max(1.0, dt_total * max(ua_wall, ua_hull) / (1.0e5 * max(avg_x, 1.0e-4)))
+
+    bracketed = False
+    h_hi = -1.0
+    for _ in range(40):
+        ci, xi, yi, ti, si, bi, tvi, lati = _solve_inner_x1_for_feed(
+            m_dot_f=m_hi,
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            ua_wall=ua_wall,
+            t_sea_k=t_sea_k,
+            recovery_ratio=recovery_ratio,
+        )
+        if ci != 0:
+            # m_hi already exceeded feasible temperature/flash envelope -> valid upper bracket
+            h_hi = -dt_total
+            bracketed = True
+            break
+        h_val = (tvi[n_stages - 1] - t_sea_k) - m_hi * xi[n_stages - 1] * lati[
+            n_stages - 1
+        ] * inv_ua_hull
+        if h_val <= 0.0:
+            h_hi = h_val
+            bracketed = True
+            break
+        m_lo = m_hi
+        h_lo = h_val
+        m_hi *= 2.0
+        if m_hi > m_hi_cap * 1.0e4:
+            break
+
+    if not bracketed:
+        return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
+
+    # 3. Safeguarded secant-bisection (Illinois) on [m_lo, m_hi]
+    fa = h_lo
+    fb = h_hi
+    a = m_lo
+    b = m_hi
+    best_m = 0.0
+    best_sol: tuple[
+        list[float],
+        list[float],
+        list[float],
+        list[float],
+        list[float],
+        list[float],
+        list[float],
+    ] | None = None
+
+    for it in range(90):
+        if fb < 0.0 and fa > 0.0 and abs(fb - fa) > 1.0e-15 and it % 4 != 3:
+            c = b - fb * (b - a) / (fb - fa)
+            if not (a + 1.0e-4 * (b - a) < c < b - 1.0e-4 * (b - a)):
+                c = 0.5 * (a + b)
+        else:
+            c = 0.5 * (a + b)
+
+        cc, xc, yc, tc, sc, bc, tvc, latc = _solve_inner_x1_for_feed(
+            m_dot_f=c,
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            ua_wall=ua_wall,
+            t_sea_k=t_sea_k,
+            recovery_ratio=recovery_ratio,
+        )
+        if cc != 0:
+            b = c
+            fb = -dt_total
+            continue
+
+        fc = (tvc[n_stages - 1] - t_sea_k) - c * xc[n_stages - 1] * latc[
+            n_stages - 1
+        ] * inv_ua_hull
+        best_m = c
+        best_sol = (xc, yc, tc, sc, bc, tvc, latc)
+
+        if abs(fc) <= 1.0e-11 or (b - a) <= 1.0e-13 * max(1.0e-12, b):
+            return 0, best_m, xc, yc, tc, sc, bc, tvc, latc
+
+        if fc > 0.0:
+            a = c
+            fa = fc
+            if fb > -dt_total:
+                fb *= 0.5
+        else:
+            b = c
+            fb = fc
+            fa *= 0.5
+
+    if best_sol is not None and best_m > 0.0:
+        xc, yc, tc, sc, bc, tvc, latc = best_sol
+        return 0, best_m, xc, yc, tc, sc, bc, tvc, latc
+    return -1, 0.0, empty, empty, empty, empty, empty, empty, empty
+
+
 def solve_med_cascade(
     *,
     t_k_1: float,
@@ -279,17 +753,31 @@ def solve_med_cascade(
         and 0.0 < recovery_ratio < 1.0
     ):
         return _infeasible_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
         )
 
     s_1_eval = max(0.0, s_1) if allow_trial_extrapolation else s_1
 
-    # 2. Sub-threshold Stage-1 vapor check (T_{v,1} <= T_sea)
+    # 2. Sub-threshold Stage-1 vapor check (T_{v,1} <= T_sea) and exact O(1) BPE lower-bound check:
+    # Since BPE(T, s) is strictly increasing in both T >= T_sea and s >= s_1,
+    # sum_{i=1}^N BPE(T_i, s_i) >= N * BPE(T_sea, s_1) for any monotonic active cascade.
     bpe_1 = bpe_sw(t_k_1, s_1_eval)
     t_v_1 = t_k_1 - bpe_1
-    if t_v_1 <= t_sea_k:
+    if t_v_1 <= t_sea_k or (
+        n_stages >= 2 and (t_k_1 - t_sea_k) <= float(n_stages) * bpe_sw(t_sea_k, s_1_eval)
+    ):
         return _dormant_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1_eval, t_sea_k=t_sea_k, s_sea=s_sea
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1_eval,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
         )
 
     ua_wall = u_wall_w_m2_k * a_wall_m2
@@ -322,26 +810,30 @@ def solve_med_cascade(
             scaling_stages=scaling_1,
         )
 
-    # 4. Smooth feed-normalized affine fixed-point marching solver for N >= 2
+    # 4. Conductance-weighted fast affine fixed-point path for N >= 2
     dt_total = t_k_1 - t_sea_k
+    inv_ua_wall = 1.0 / ua_wall
+    inv_ua_hull = 1.0 / ua_hull
+
     if warm_start is not None and len(warm_start[0]) == n_stages and len(warm_start[1]) == n_stages:
         t_k = list(warm_start[0])
         s = list(warm_start[1])
         t_k[0] = t_k_1
         s[0] = s_1_eval
     else:
+        # Conductance-weighted cold-start temperature profile (resistance proportional to 1/UA)
+        r_th_total = float(n_stages - 1) * inv_ua_wall + inv_ua_hull
         t_k = [
-            t_k_1 - dt_total * (float(i) / float(n_stages))
+            t_k_1 - dt_total * ((float(i) * inv_ua_wall) / r_th_total)
             for i in range(n_stages)
         ]
-        # Initial salinity profile assuming equal vapor split x_i = R_w / N
         x_init = recovery_ratio / float(n_stages)
         y_1_init = 1.0 - x_init
         s = [s_1_eval * (y_1_init / (1.0 - float(i + 1) * x_init)) for i in range(n_stages)]
         s[0] = s_1_eval
 
-    converged = False
-    choked = False
+    fp_ok = False
+    fp_choked = False
     m_dot_f = 0.0
     x_cur: list[float] = []
     y_cur: list[float] = []
@@ -349,16 +841,13 @@ def solve_med_cascade(
     t_v_cur: list[float] = []
     latent_cur: list[float] = []
 
-    inv_ua_wall = 1.0 / ua_wall
-    inv_ua_hull = 1.0 / ua_hull
     t_eval = [0.0] * n_stages
     s_eval = [0.0] * n_stages
     r_terms = [0.0] * n_stages
     t_new = [0.0] * n_stages
     s_new = [0.0] * n_stages
 
-    max_iter = 120
-    for iteration in range(max_iter):
+    for iteration in range(45):
         for i in range(n_stages):
             ti = t_k[i]
             if ti < t_sea_k:
@@ -370,15 +859,13 @@ def solve_med_cascade(
             si = s[i]
             if si < 0.0:
                 si = 0.0
-            elif si > 0.20:
-                si = 0.20
+            elif si > _S_SHOOT_POLY_MAX:
+                si = _S_SHOOT_POLY_MAX
             s_eval[i] = si
 
         prof = _compute_normalized_profile(t_eval, s_eval, recovery_ratio)
         if prof is None:
-            return _infeasible_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
-            )
+            break
         x_cur, y_cur, bpe_cur, t_v_cur, latent_cur = prof
 
         sum_bpe = 0.0
@@ -397,10 +884,9 @@ def solve_med_cascade(
             r_terms[i] = ri
             sum_r += ri
 
-        if bad_y:
-            return _infeasible_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
-            )
+        if bad_y or bad_x:
+            # Hand off cleanly to globally convergent 1-D bracketed shooting solver
+            break
 
         dt_avail = dt_total - sum_bpe
         t_new[0] = t_k_1
@@ -408,7 +894,7 @@ def solve_med_cascade(
         y0 = y_cur[0]
 
         if dt_avail <= 0.0:
-            # Test zero-flow limiting profile to confirm genuine BPE choking.
+            # Fast O(N) zero-flow BPE-choking verification
             max_dt_err = 0.0
             max_ds_err = 0.0
             for i in range(1, n_stages):
@@ -428,18 +914,16 @@ def solve_med_cascade(
             s[:] = s_new
             m_dot_f = 0.0
             if max_dt_err < 1.0e-11 and max_ds_err < 1.0e-12:
-                choked = True
-                converged = True
+                fp_choked = True
+                fp_ok = True
                 break
             continue
 
-        if sum_r <= 0.0 or bad_x:
-            return _infeasible_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
-            )
+        if sum_r <= 0.0:
+            break
 
         m_dot_f = dt_avail / sum_r
-        relax = 1.0 if iteration < 40 else 0.5
+        relax = 1.0 if iteration < 20 else 0.5
         max_dt_err = 0.0
         max_ds_err = 0.0
         for i in range(1, n_stages):
@@ -461,50 +945,107 @@ def solve_med_cascade(
                 s[i] = s[i] + relax * (si_next - s[i])
 
         if max_dt_err < 1.0e-11 and max_ds_err < 1.0e-12:
-            converged = True
-            choked = False
+            fp_ok = True
+            fp_choked = False
             break
 
-    if not converged:
-        return _infeasible_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
-        )
-
-    if choked or m_dot_f <= 0.0:
+    if fp_ok and fp_choked:
         return _dormant_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1_eval,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
         )
 
-    # Final exact recomputation at converged (t_k, s)
-    prof_final = _compute_normalized_profile(t_k, s, recovery_ratio)
-    if prof_final is None:
-        return _infeasible_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
-        )
-    x_cur, y_cur, bpe_cur, t_v_cur, latent_cur = prof_final
+    # 5. Recompute final properties if fixed-point converged; else run exact bracketed shooting
+    if fp_ok:
+        prof_final = _compute_normalized_profile(t_k, s, recovery_ratio)
+        if prof_final is None:
+            fp_ok = False
+        else:
+            x_cur, y_cur, bpe_cur, t_v_cur, latent_cur = prof_final
+            if (
+                any(xi <= 0.0 for xi in x_cur)
+                or any(yi <= 0.0 for yi in y_cur)
+                or any(t_v_cur[i - 1] <= t_k[i] for i in range(1, n_stages))
+                or t_v_cur[n_stages - 1] <= t_sea_k
+            ):
+                fp_ok = False
 
-    # Strict domain & positivity checks on converged active state
+    if not fp_ok:
+        shoot_code, m_dot_f, x_cur, y_cur, t_k, s, bpe_cur, t_v_cur, latent_cur = (
+            _solve_cascade_bracketed_shooting(
+                t_k_1=t_k_1,
+                s_1=s_1_eval,
+                n_stages=n_stages,
+                ua_wall=ua_wall,
+                ua_hull=ua_hull,
+                t_sea_k=t_sea_k,
+                recovery_ratio=recovery_ratio,
+            )
+        )
+        if shoot_code == 1:
+            return _dormant_solution(
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1_eval,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
+            )
+        if shoot_code != 0 or m_dot_f <= 0.0:
+            return _infeasible_solution(
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
+            )
+
+    # 6. Strict domain, positivity & monotonicity checks on converged active state
     for i in range(n_stages):
         if not _domain_valid_stage(
             t_k[i], s[i], allow_trial_extrapolation=allow_trial_extrapolation
         ):
             return _infeasible_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
             )
         if x_cur[i] <= 0.0 or y_cur[i] <= 0.0:
             return _infeasible_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
             )
 
-    # Strict monotonicity check: T_{v,i-1} > T_{K,i} and T_{v,N} > T_sea
     for i in range(1, n_stages):
         if t_v_cur[i - 1] <= t_k[i]:
             return _dormant_solution(
-                n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+                n_stages=n_stages,
+                t_k_1=t_k_1,
+                s_1=s_1_eval,
+                t_sea_k=t_sea_k,
+                s_sea=s_sea,
+                compute_scaling=compute_scaling,
             )
     if t_v_cur[n_stages - 1] <= t_sea_k:
         return _dormant_solution(
-            n_stages=n_stages, t_k_1=t_k_1, s_1=s_1, t_sea_k=t_sea_k, s_sea=s_sea
+            n_stages=n_stages,
+            t_k_1=t_k_1,
+            s_1=s_1_eval,
+            t_sea_k=t_sea_k,
+            s_sea=s_sea,
+            compute_scaling=compute_scaling,
         )
 
     m_dot_d = tuple(m_dot_f * xi for xi in x_cur)
