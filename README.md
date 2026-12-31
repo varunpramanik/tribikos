@@ -33,7 +33,7 @@ In moderate pitch (±5°), tracking the Sun across the sky dominates. Under an e
 That kind of non-obvious coupling is the main reason to build the simulator: **does the next unit of engineering budget belong in active tracking, wider-angle low-concentration optics, or better hydrodynamic pitch damping?**
 
 <details>
-<summary>Reproduce this comparison (or run the V&amp;V suite) locally</summary>
+<summary>Reproduce this comparison, launch the workbench, or run the V&amp;V suite locally</summary>
 
 With [`uv`](https://docs.astral.sh/uv/) installed, run this from the repository root (try changing `(5, 44)` to `(5, 20, 30, 44)` to inspect where the crossover happens):
 
@@ -62,6 +62,14 @@ To run the full thermodynamic conservation and Python-to-Mojo parity test suite:
 uv run --frozen pytest
 ```
 
+To compile the native Mojo AVX2 kernel, build the frontend bundle, and launch the local workbench at `http://127.0.0.1:8000`:
+
+```bash
+make build-mojo
+make build-web
+uv run --frozen tribikos serve
+```
+
 </details>
 
 ## What's Grounded vs. What's Simplified
@@ -70,13 +78,14 @@ To keep the model useful without pretending it's a finished naval digital twin, 
 
 - **Empirical seawater & scaling physics:** Seawater density, specific heat, analytical enthalpy integrals, pure-water saturation (`IAPWS-IF97`), and Boiling Point Elevation follow published correlations from Sharqawy, Lienhard & Zubair (2010), paired with retrograde solubility envelopes for alkaline scale (CaCO₃) and gypsum (CaSO₄). Governing SI equations and numerical test vectors live in [`PHYSICS_SPEC.md`](PHYSICS_SPEC.md).
 - **Conservation & ceiling invariants:** Automated tests enforce water mass, salt mass, and First-Law thermal energy balances across 24-hour diurnal runs, verify that single-stage output stays below the theoretical latent-heat ceiling, and test BPE choking when too many stages are stacked onto a narrow temperature span.
-- **Known simplifications & open questions:** Wave pitch is currently modeled with a 1D damped harmonic transfer function rather than 3D wave-body hydrodynamics; stepped stage vacuum pressures are assumed maintainable without deducting vacuum-pumping power; and scaling flags mark thermodynamic precipitation thresholds rather than time-dependent surface fouling rates.
+- **Known simplifications & open questions:** Wave pitch defaults to a 1D damped harmonic transfer function (with drop-in RAO table support via `rom_hydrodynamics.json`; 3D wave-body RAO precomputation is next); stepped stage vacuum pressures are assumed maintainable without deducting vacuum-pumping power; and scaling flags mark thermodynamic precipitation thresholds rather than time-dependent surface fouling rates.
 
 ## Architecture & Current Status
 
 - **Python & SciPy Reference Oracle ([`src/tribikos/physics/`](src/tribikos/physics/)):** Pure-Python 1D dynamic solver, `IAPWS-IF97` steam properties, and strict Pydantic schemas serving as the readable ground-truth baseline.
 - **Mojo 1.3+ AVX2 Performance Kernel ([`src/mojo/tribikos_kernels.mojo`](src/mojo/tribikos_kernels.mojo)):** Native SIMD-vectorized solver (`tribikos_kernels.so`, 4-wide `Float64` AVX2 lanes) communicating over a zero-copy NumPy FFI boundary so multi-hundred-point 2D trade-space sweeps run quickly on modest Linux laptop hardware. Cross-language parity and timings are recorded in [`docs/benchmarks/m2_5_mojo_avx2_benchmarks.md`](docs/benchmarks/m2_5_mojo_avx2_benchmarks.md).
-- **Parametric Engineering Workbench (*in development*):** FastAPI + React/TypeScript + Plotly.js browser interface designed to pair bounded input controls, a live `Mojo AVX2 (.so)` vs. `Python SciPy` engine switcher, and an interactive SVG buoy cross-section with diurnal telemetry and 2D contour maps.
+- **Parametric Engineering Workbench ([`src/tribikos/api/`](src/tribikos/api/), [`web/`](web/)):** FastAPI + React/TypeScript + Plotly.js dark-mode browser interface pairing bounded engineering inputs, a live `Mojo AVX2 (.so)` vs. `Python SciPy` engine switcher, an interactive chined CPC-Fresnel buoy cross-section, 3-tab diurnal/cascade/exergy telemetry with 2D $N \times C$ trade-space contour maps, and an interactive wave-pitch alignment explainer.
+- **Level-2 Hydrodynamics & Global Sensitivity Notebook (*in development — Milestone 4*):** Self-contained Google Colab workflow for 5,000-point Sobol sensitivity analysis and 3D `Capytaine` linear wave-body RAO precomputation (`rom_hydrodynamics.json`).
 
 **Project docs:** [`BRIEF.md`](BRIEF.md) · [`PHYSICS_SPEC.md`](PHYSICS_SPEC.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/benchmarks/m2_5_mojo_avx2_benchmarks.md`](docs/benchmarks/m2_5_mojo_avx2_benchmarks.md) · [`tests/`](tests/) · [`TODOS.md`](TODOS.md)
 
