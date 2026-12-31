@@ -764,16 +764,25 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
-            <Waves className="h-3 w-3 text-sky-400" aria-hidden="true" />
-            {optics?.active_rom_summary
-              ? `ROM: ${optics.active_rom_summary.description}`
-              : "Analytical damped harmonic pitch RAO"}
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <span className="flex min-w-0 flex-1 items-center gap-1 text-[10px] text-slate-400">
+            <Waves className="h-3 w-3 shrink-0 text-sky-400" aria-hidden="true" />
+            <span
+              className="truncate"
+              title={
+                optics?.active_rom_summary
+                  ? optics.active_rom_summary.description
+                  : "Analytical damped harmonic pitch RAO"
+              }
+            >
+              {optics?.active_rom_summary
+                ? `ROM: ${optics.active_rom_summary.description}`
+                : "Analytical damped harmonic pitch RAO"}
+            </span>
           </span>
           {kpis?.scaling_status === "CRITICAL_GYPSUM_SCALE" && (
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-300">
-              <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-rose-300">
+              <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
               Stage {kpis.limiting_stage_index} gypsum breach
             </span>
           )}

@@ -67,11 +67,12 @@
 - [x] **Gate:** Receive Astra / Varun review sign-off, mark PR #4 ready, and squash-merge into `main` (merged via PR #4 @ `4cd947d`)
 
 ### Milestone 4 — Google Colab Level-2 Hydrodynamics & Final Documentation (`milestone/m4-colab-rom`)
-- [ ] Author self-contained `notebooks/colab_level2_surrogate.ipynb` ready for Google Colab running a **5,000-point Sobol global sensitivity analysis** and **`Capytaine` 3D linear wave RAO precomputation** exporting `rom_hydrodynamics.json`
-- [ ] Validate `rom_hydrodynamics.json` schema compatibility and drop-in round-trip locally against `optics.py` and the Workbench API
-- [ ] Document how to reproduce the wave-pitch comparison in the workbench, including the assumptions behind the simplified animation and the limits of applying a sinusoidal result to irregular seas.
-- [ ] Perform final `README.md` documentation polish (strictly preserving `---\n*In honor of Mary the Jewess*` as the final two lines)
-- [ ] Run dual fresh-context Critics (**Physics & Mojo FFI** + **Workbench UX & Resilience**), post final V&V report + Artifact, and squash-merge PR #5
+- [x] Author self-contained `notebooks/colab_level2_surrogate.ipynb` ready for Google Colab running a **5,000-point Sobol global sensitivity analysis** (`5,120` scrambled Saltelli/Jansen evaluations + Cubic RBF/Ridge surrogates) and **`Capytaine` 3D linear wave RAO precomputation** exporting `notebooks/rom_hydrodynamics.json`
+- [x] Validate `rom_hydrodynamics.json` schema compatibility and drop-in round-trip locally against `optics.py` and the Workbench API (`tests/test_colab_rom.py`)
+- [x] Document how to reproduce the wave-pitch comparison in the workbench, including the assumptions behind the simplified animation and the limits of applying a sinusoidal result to irregular seas (`docs/wave_pitch_comparison.md`)
+- [x] Perform final `README.md` documentation polish (strictly preserving `---\n*In honor of Mary the Jewess*` as the final two lines)
+- [x] Run dual fresh-context Critics (**Physics & Mojo FFI** -> `UNCONDITIONAL PASS`; **Workbench UX & Resilience** -> `UNCONDITIONAL PASS` after Colab Mojo auto-compile / `ProcessPoolExecutor` pure-Python fallback, `files.download` helper, and `BuoySchematic.tsx` footer truncation fixes)
+- [ ] **Gate:** Receive Astra / Varun review sign-off, mark PR #5 ready, and squash-merge into `main`
 
 ---
 
