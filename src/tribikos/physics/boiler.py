@@ -241,6 +241,9 @@ def solve_diurnal_med_python(
     rom: HydrodynamicROM | None = None,
     integrator: Literal["rk45", "rk4_substep"] = "rk45",
     max_substep_s: float = 10.0,
+    _rk45_rtol: float = 1.0e-7,
+    _rk45_atol: float = 1.0e-9,
+    _refine_borderline: bool = True,
 ) -> DiurnalResult:
     """Integrate the coupled 24-hour MED buoy ODE system in pure base SI units.
 
@@ -463,10 +466,11 @@ def solve_diurnal_med_python(
         *,
         allow_fsal_cache: bool = False,
         skip_safe_cascade: bool = False,
-    ) -> tuple[bool, float, float]:
+    ) -> tuple[bool, float, float, list[float]]:
         """Strictly validate an accepted trajectory point and update run-wide extrema."""
         nonlocal traj_t_k_1_peak, traj_s_max, traj_any_active
 
+        stage_margins = [math.inf] * n_stages
         m_salt_val = float(y[_IDX_M_SALT_1])
         h_1_val = float(y[_IDX_H_1])
         recovered = _recover_stage1_state(
@@ -477,7 +481,7 @@ def solve_diurnal_med_python(
             allow_trial_extrapolation=False,
         )
         if recovered is None:
-            return False, t_guess_box[0], s_sea
+            return False, t_guess_box[0], s_sea, stage_margins
         t_k_1, s_1 = recovered
         t_guess_box[0] = t_k_1
 
@@ -493,6 +497,8 @@ def solve_diurnal_med_python(
                 ):
                     cas = c_sol
 
+        # Restrict skip_safe_cascade strictly to N == 1 so downstream metallic
+        # stages (2..N) scaling margins are never hidden at accepted midpoints.
         skip_n1_safe = (
             skip_safe_cascade and n_stages == 1 and s_1 <= s_1_guaranteed_safe_max
         )
@@ -504,31 +510,31 @@ def solve_diurnal_med_python(
                 if s_1 > traj_s_max:
                     traj_s_max = s_1
                 sc1_m = evaluate_stage_scaling(t_k_1, s_1, is_volumetric_stage1=True).margin_k
+                stage_margins[0] = sc1_m
                 if sc1_m < traj_stage_min_margin[0]:
                     traj_stage_min_margin[0] = sc1_m
                 traj_stage_ever_active[0] = True
-                return True, t_k_1, s_1
+                return True, t_k_1, s_1, stage_margins
 
-            if not (skip_safe_cascade and s_1 <= s_1_guaranteed_safe_max):
-                cas = solve_med_cascade(
-                    t_k_1=t_k_1,
-                    s_1=s_1,
-                    n_stages=n_stages,
-                    u_wall_w_m2_k=config.u_wall_w_m2_k,
-                    a_wall_m2=config.a_wall_m2,
-                    u_hull_w_m2_k=u_hull_eff,
-                    a_hull_m2=config.a_hull_m2,
-                    t_sea_k=t_sea,
-                    s_sea=s_sea,
-                    recovery_ratio=config.recovery_ratio,
-                    compute_scaling=False,
-                    warm_start=warm_box[0],
-                    allow_trial_extrapolation=False,
-                )
-                if cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
-                    return False, t_k_1, s_1
-                if cas.status is SolverStatusCode.OK:
-                    warm_box[0] = (list(cas.t_k_stages), list(cas.s_stages_kg_kg))
+            cas = solve_med_cascade(
+                t_k_1=t_k_1,
+                s_1=s_1,
+                n_stages=n_stages,
+                u_wall_w_m2_k=config.u_wall_w_m2_k,
+                a_wall_m2=config.a_wall_m2,
+                u_hull_w_m2_k=u_hull_eff,
+                a_hull_m2=config.a_hull_m2,
+                t_sea_k=t_sea,
+                s_sea=s_sea,
+                recovery_ratio=config.recovery_ratio,
+                compute_scaling=False,
+                warm_start=warm_box[0],
+                allow_trial_extrapolation=False,
+            )
+            if cas.status is SolverStatusCode.INFEASIBLE_OR_NONCONVERGED:
+                return False, t_k_1, s_1, stage_margins
+            if cas.status is SolverStatusCode.OK:
+                warm_box[0] = (list(cas.t_k_stages), list(cas.s_stages_kg_kg))
 
         # Record accepted-trajectory extrema & activity
         if t_k_1 > traj_t_k_1_peak:
@@ -537,6 +543,7 @@ def solve_diurnal_med_python(
             traj_s_max = s_1
 
         sc1_m = evaluate_stage_scaling(t_k_1, s_1, is_volumetric_stage1=True).margin_k
+        stage_margins[0] = sc1_m
         if sc1_m < traj_stage_min_margin[0]:
             traj_stage_min_margin[0] = sc1_m
         traj_stage_ever_active[0] = True
@@ -550,13 +557,132 @@ def solve_diurnal_med_python(
                 m_i = evaluate_stage_scaling(
                     cas.t_k_stages[i], s_i, is_volumetric_stage1=False
                 ).margin_k
+                stage_margins[i] = m_i
                 if m_i < traj_stage_min_margin[i]:
                     traj_stage_min_margin[i] = m_i
                 traj_stage_ever_active[i] = True
         elif cas is None and (t_k_1 - bpe_sw(t_k_1, s_1)) > t_sea and n_stages == 1:
             traj_any_active = True
 
-        return True, t_k_1, s_1
+        return True, t_k_1, s_1, stage_margins
+
+    def refine_accepted_step_margins(
+        s_prev_val: float,
+        s_end_val: float,
+        t_mid_guess: float,
+        prev_margins: list[float],
+        mid_margins: list[float],
+        end_margins: list[float],
+        dh1_prev_val: float,
+        dh1_next_val: float,
+        eval_state_u: Callable[[float], NDArray[np.float64]],
+    ) -> tuple[bool, bool]:
+        """Multi-stage (1..N) 9-point octile + golden-section trough refinement on [0, 1]."""
+        sal_or_cool = (
+            dh1_prev_val <= 0.0
+            or dh1_next_val <= 0.0
+            or abs(s_end_val - s_prev_val) > 1.0e-9 * max(1.0, s_prev_val)
+        )
+        needs_trough_scan = False
+        for i in range(n_stages):
+            mp = prev_margins[i]
+            mm = mid_margins[i]
+            me = end_margins[i]
+            m_min3 = min(mp, mm, me)
+            if not math.isfinite(m_min3):
+                continue
+            if not (m_min3 <= traj_stage_min_margin[i] + 1.0 or m_min3 <= 4.0):
+                continue
+            if not (math.isfinite(mp) and math.isfinite(mm) and math.isfinite(me)):
+                needs_trough_scan = True
+                break
+            curv = mp - 2.0 * mm + me
+            interior_vertex = (mm < min(mp, me)) or (
+                curv > -1.0e-6 and abs(me - mp) <= 3.0 * max(curv, 0.0) + 1.0e-6
+            )
+            if interior_vertex or (m_min3 <= 4.0 and (sal_or_cool or curv > -1.0e-6)):
+                needs_trough_scan = True
+                break
+
+        if not needs_trough_scan:
+            return True, False
+
+        octile_grid: list[list[float]] = [[math.inf] * n_stages for _ in range(9)]
+        octile_grid[0] = prev_margins
+        octile_grid[4] = mid_margins
+        octile_grid[8] = end_margins
+        for q in (1, 2, 3, 5, 6, 7):
+            y_oct = eval_state_u(0.125 * float(q))
+            ok_oct, _, _, m_oct = validate_and_record_accepted(y_oct)
+            if not ok_oct:
+                return False, True
+            octile_grid[q] = m_oct
+
+        for stg_i in range(n_stages):
+            q_best = 0
+            m_best = octile_grid[0][stg_i]
+            for q in range(1, 9):
+                mq = octile_grid[q][stg_i]
+                if mq < m_best:
+                    m_best = mq
+                    q_best = q
+            if not math.isfinite(m_best) or m_best > traj_stage_min_margin[stg_i] + 0.25:
+                continue
+
+            u_lo = 0.125 * float(max(0, q_best - 1))
+            u_hi = 0.125 * float(min(8, q_best + 1))
+
+            def _neg_stage_margin(
+                u_q: float,
+                s_idx: int = stg_i,
+                t_g: float = t_mid_guess,
+            ) -> float:
+                yq = eval_state_u(u_q)
+                rec = _recover_stage1_state(
+                    float(yq[_IDX_M_SALT_1]),
+                    float(yq[_IDX_H_1]),
+                    m_1,
+                    t_g,
+                    allow_trial_extrapolation=True,
+                )
+                if rec is None:
+                    return -1.0e6
+                tk1_q, s1_raw = rec
+                s1_q = max(0.0, s1_raw)
+                if s_idx == 0:
+                    return -evaluate_stage_scaling(
+                        tk1_q, s1_q, is_volumetric_stage1=True
+                    ).margin_k
+                cas_q = solve_med_cascade(
+                    t_k_1=tk1_q,
+                    s_1=s1_q,
+                    n_stages=n_stages,
+                    u_wall_w_m2_k=config.u_wall_w_m2_k,
+                    a_wall_m2=config.a_wall_m2,
+                    u_hull_w_m2_k=u_hull_eff,
+                    a_hull_m2=config.a_hull_m2,
+                    t_sea_k=t_sea,
+                    s_sea=s_sea,
+                    recovery_ratio=config.recovery_ratio,
+                    compute_scaling=False,
+                    warm_start=warm_box[0],
+                    allow_trial_extrapolation=True,
+                )
+                if cas_q.status is not SolverStatusCode.OK:
+                    return -1.0e6
+                return -evaluate_stage_scaling(
+                    cas_q.t_k_stages[s_idx],
+                    cas_q.s_stages_kg_kg[s_idx],
+                    is_volumetric_stage1=False,
+                ).margin_k
+
+            u_mstar = _golden_section_max_time(u_lo, u_hi, _neg_stage_margin, iters=24)
+            y_mstar = eval_state_u(u_mstar)
+            ok_mstar, _, _, _ = validate_and_record_accepted(y_mstar)
+            if not ok_mstar:
+                return False, True
+
+        return True, True
 
     def is_exact_quiescent_interval(
         k: int,
@@ -578,7 +704,7 @@ def solve_diurnal_med_python(
     y_history = np.zeros((state_dim, num_steps), dtype=_F8_LE)
     fault_from_idx: int | None = None
 
-    ok0, t_cur, s_cur = validate_and_record_accepted(y0)
+    ok0, t_cur, s_cur, prev_stage_margins = validate_and_record_accepted(y0)
     y_history[:, 0] = y0
     if not ok0:
         fault_from_idx = 0
@@ -618,8 +744,8 @@ def solve_diurnal_med_python(
                         y_cur,
                         t_b,
                         max_step=seg_max_step,
-                        rtol=1.0e-7,
-                        atol=1.0e-9,
+                        rtol=_rk45_rtol,
+                        atol=_rk45_atol,
                         first_step=first_step,
                     )
                 except _TrialStageOverflowError:
@@ -648,18 +774,18 @@ def solve_diurnal_med_python(
                     h1_next = float(y_next[_IDX_H_1])
                     dh1_next = float(stepper.f[_IDX_H_1])
 
-                    ok_end, t_end_s, s_end_s = validate_and_record_accepted(
+                    ok_end, t_end_s, s_end_s, end_stage_margins = validate_and_record_accepted(
                         y_next, allow_fsal_cache=True, skip_safe_cascade=True
                     )
                     if not ok_end:
                         interval_faulted = True
                         break
 
-                    # Always validate dense-output midpoint (detects mid-step activity/excursions)
+                    # Always validate dense-output midpoint (never skips Stages 2..N when active)
                     dense = stepper.dense_output()
                     y_mid = np.asarray(dense(0.5 * (t_prev + t_next)), dtype=_F8_LE)
                     h1_mid = float(y_mid[_IDX_H_1])
-                    ok_mid, t_mid_s, s_mid_s = validate_and_record_accepted(
+                    ok_mid, t_mid_s, s_mid_s, mid_stage_margins = validate_and_record_accepted(
                         y_mid, skip_safe_cascade=True
                     )
                     if not ok_mid:
@@ -676,52 +802,37 @@ def solve_diurnal_med_python(
 
                         t_peak_star = _golden_section_max_time(t_prev, t_next, _dense_h1)
                         y_star = np.asarray(dense(t_peak_star), dtype=_F8_LE)
-                        ok_star, _, _ = validate_and_record_accepted(y_star)
+                        ok_star, _, _, _ = validate_and_record_accepted(y_star)
                         if not ok_star:
                             interval_faulted = True
                             break
 
-                    # Refine Stage-1 scaling margin minimum when salinity shifts near threshold
-                    m1_prev = evaluate_stage_scaling(
-                        t_prev_state, s_prev_state, is_volumetric_stage1=True
-                    ).margin_k
-                    m1_mid = evaluate_stage_scaling(
-                        t_mid_s, s_mid_s, is_volumetric_stage1=True
-                    ).margin_k
-                    m1_end = evaluate_stage_scaling(
-                        t_end_s, s_end_s, is_volumetric_stage1=True
-                    ).margin_k
-                    if (
-                        abs(s_end_s - s_prev_state) > 1.0e-9
-                        and min(m1_prev, m1_mid, m1_end) < 5.0
-                        and m1_mid < min(m1_prev, m1_end)
-                    ):
-                        def _neg_margin1_dense(
-                            t_q: float, d_fn: Any = dense, t_g: float = t_mid_s
-                        ) -> float:
-                            yq = np.asarray(d_fn(t_q), dtype=_F8_LE)
-                            rec = _recover_stage1_state(
-                                float(yq[_IDX_M_SALT_1]),
-                                float(yq[_IDX_H_1]),
-                                m_1,
-                                t_g,
-                                allow_trial_extrapolation=True,
-                            )
-                            if rec is None:
-                                return 1.0e6
-                            return -evaluate_stage_scaling(
-                                rec[0], max(0.0, rec[1]), is_volumetric_stage1=True
-                            ).margin_k
+                    # Multi-stage (1..N) 9-point octile + golden-section margin trough refinement
+                    def _eval_dense_u(
+                        u_q: float,
+                        d_fn: Any = dense,
+                        ta_s: float = t_prev,
+                        dt_s_step: float = t_next - t_prev,
+                    ) -> NDArray[np.float64]:
+                        return np.asarray(d_fn(ta_s + u_q * dt_s_step), dtype=_F8_LE)
 
-                        t_mstar = _golden_section_max_time(t_prev, t_next, _neg_margin1_dense)
-                        y_mstar = np.asarray(dense(t_mstar), dtype=_F8_LE)
-                        ok_mstar, _, _ = validate_and_record_accepted(y_mstar)
-                        if not ok_mstar:
-                            interval_faulted = True
-                            break
+                    ok_trough, scanned_octiles = refine_accepted_step_margins(
+                        s_prev_state,
+                        s_end_s,
+                        t_mid_s,
+                        prev_stage_margins,
+                        mid_stage_margins,
+                        end_stage_margins,
+                        dh1_prev,
+                        dh1_next,
+                        _eval_dense_u,
+                    )
+                    if not ok_trough:
+                        interval_faulted = True
+                        break
 
                     # Also scan interior points when approaching domain boundaries
-                    if (
+                    if not scanned_octiles and (
                         _near_domain_boundary(t_prev_state, s_prev_state)
                         or _near_domain_boundary(t_mid_s, s_mid_s)
                         or _near_domain_boundary(t_end_s, s_end_s)
@@ -730,7 +841,7 @@ def solve_diurnal_med_python(
                             y_in = np.asarray(
                                 dense(t_prev + frac * (t_next - t_prev)), dtype=_F8_LE
                             )
-                            ok_in, _, _ = validate_and_record_accepted(y_in)
+                            ok_in, _, _, _ = validate_and_record_accepted(y_in)
                             if not ok_in:
                                 interval_faulted = True
                                 break
@@ -740,6 +851,7 @@ def solve_diurnal_med_python(
                     y_cur = y_next
                     t_cur = t_end_s
                     s_cur = s_end_s
+                    prev_stage_margins = end_stage_margins
                     prev_h = float(stepper.step_size)
 
                 if interval_faulted:
@@ -790,8 +902,10 @@ def solve_diurnal_med_python(
                         # Evaluate RHS at y_next first so FSAL cache updates Stages 2..N
                         # scaling margins & s_max inside validate_and_record_accepted at zero cost.
                         dy_end, bad_end = evaluate_rhs_trial(t_sub + h, y_next)
-                        ok_next, t_next_s, s_next_s = validate_and_record_accepted(
-                            y_next, allow_fsal_cache=(not bad_end), skip_safe_cascade=True
+                        ok_next, t_next_s, s_next_s, end_stage_margins = (
+                            validate_and_record_accepted(
+                                y_next, allow_fsal_cache=(not bad_end), skip_safe_cascade=True
+                            )
                         )
                         if not ok_next:
                             interval_faulted = True
@@ -804,8 +918,8 @@ def solve_diurnal_med_python(
                         h1_mid = float(y_mid[_IDX_H_1])
                         h1_next = float(y_next[_IDX_H_1])
 
-                        ok_mid, t_mid_s, s_mid_s = validate_and_record_accepted(
-                            y_mid, skip_safe_cascade=True
+                        ok_mid, t_mid_s, s_mid_s, mid_stage_margins = (
+                            validate_and_record_accepted(y_mid, skip_safe_cascade=True)
                         )
                         if not ok_mid:
                             interval_faulted = True
@@ -829,63 +943,44 @@ def solve_diurnal_med_python(
 
                             u_star = _golden_section_max_time(0.0, 1.0, _hermite_h1)
                             y_star = _hermite_eval(u_star, h, y_cur, k1, y_next, dy_end_use)
-                            ok_star, _, _ = validate_and_record_accepted(y_star)
+                            ok_star, _, _, _ = validate_and_record_accepted(y_star)
                             if not ok_star:
                                 interval_faulted = True
                                 break
 
-                        m1_prev = evaluate_stage_scaling(
-                            t_cur, s_cur, is_volumetric_stage1=True
-                        ).margin_k
-                        m1_mid = evaluate_stage_scaling(
-                            t_mid_s, s_mid_s, is_volumetric_stage1=True
-                        ).margin_k
-                        m1_end = evaluate_stage_scaling(
-                            t_next_s, s_next_s, is_volumetric_stage1=True
-                        ).margin_k
-                        if (
-                            abs(s_next_s - s_cur) > 1.0e-9
-                            and min(m1_prev, m1_mid, m1_end) < 5.0
-                            and m1_mid < min(m1_prev, m1_end)
-                        ):
-                            def _neg_margin1_hermite(
-                                u_q: float,
-                                hh: float = h,
-                                y0_s: NDArray[np.float64] = y_cur,
-                                d0_s: NDArray[np.float64] = k1,
-                                y1_s: NDArray[np.float64] = y_next,
-                                d1_s: NDArray[np.float64] = dy_end_use,
-                                t_g: float = t_mid_s,
-                            ) -> float:
-                                yq = _hermite_eval(u_q, hh, y0_s, d0_s, y1_s, d1_s)
-                                rec = _recover_stage1_state(
-                                    float(yq[_IDX_M_SALT_1]),
-                                    float(yq[_IDX_H_1]),
-                                    m_1,
-                                    t_g,
-                                    allow_trial_extrapolation=True,
-                                )
-                                if rec is None:
-                                    return 1.0e6
-                                return -evaluate_stage_scaling(
-                                    rec[0], max(0.0, rec[1]), is_volumetric_stage1=True
-                                ).margin_k
+                        def _eval_hermite_u(
+                            u_q: float,
+                            hh: float = h,
+                            y0_s: NDArray[np.float64] = y_cur,
+                            d0_s: NDArray[np.float64] = k1,
+                            y1_s: NDArray[np.float64] = y_next,
+                            d1_s: NDArray[np.float64] = dy_end_use,
+                        ) -> NDArray[np.float64]:
+                            return _hermite_eval(u_q, hh, y0_s, d0_s, y1_s, d1_s)
 
-                            u_mstar = _golden_section_max_time(0.0, 1.0, _neg_margin1_hermite)
-                            y_mstar = _hermite_eval(u_mstar, h, y_cur, k1, y_next, dy_end_use)
-                            ok_mstar, _, _ = validate_and_record_accepted(y_mstar)
-                            if not ok_mstar:
-                                interval_faulted = True
-                                break
+                        ok_trough, scanned_octiles = refine_accepted_step_margins(
+                            s_cur,
+                            s_next_s,
+                            t_mid_s,
+                            prev_stage_margins,
+                            mid_stage_margins,
+                            end_stage_margins,
+                            float(k1[_IDX_H_1]),
+                            float(dy_end_use[_IDX_H_1]),
+                            _eval_hermite_u,
+                        )
+                        if not ok_trough:
+                            interval_faulted = True
+                            break
 
-                        if (
+                        if not scanned_octiles and (
                             _near_domain_boundary(t_cur, s_cur)
                             or _near_domain_boundary(t_mid_s, s_mid_s)
                             or _near_domain_boundary(t_next_s, s_next_s)
                         ):
                             for frac in (0.25, 0.75):
                                 y_in = _hermite_eval(frac, h, y_cur, k1, y_next, dy_end_use)
-                                ok_in, _, _ = validate_and_record_accepted(y_in)
+                                ok_in, _, _, _ = validate_and_record_accepted(y_in)
                                 if not ok_in:
                                     interval_faulted = True
                                     break
@@ -895,6 +990,7 @@ def solve_diurnal_med_python(
                         y_cur = y_next
                         t_cur = t_next_s
                         s_cur = s_next_s
+                        prev_stage_margins = end_stage_margins
                         t_sub += h
                         remaining = t_b - t_sub
                         step_done = True
@@ -1110,6 +1206,133 @@ def solve_diurnal_med_python(
 
     gor = (m_d_total * H_FG_REF_J_PER_KG) / max(q_solar_total, 1.0)
     min_scaling_margin_overall = min(entry.min_scaling_margin_k for entry in stage_profiles)
+
+    # Consistent borderline scaling-threshold refinement (+/-0.15 K around 0.0 K & 3.0 K)
+    if (
+        integrator == "rk45"
+        and _refine_borderline
+        and max_substep_s > 0.25
+        and overall_status is not SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
+        and (
+            abs(min_scaling_margin_overall) <= 0.15
+            or abs(min_scaling_margin_overall - 3.0) <= 0.15
+        )
+    ):
+        total_span_s = float(time_s[-1] - time_s[0])
+        if total_span_s <= 1800.0:
+            return solve_diurnal_med_python(
+                config,
+                forcing=diurnal_forcing,
+                rom=rom,
+                integrator="rk45",
+                max_substep_s=0.25,
+                _rk45_rtol=1.0e-9,
+                _rk45_atol=1.0e-11,
+                _refine_borderline=False,
+            )
+
+        # Long-horizon borderline run: refine only the near-minimum active window
+        near_idxs = np.flatnonzero(min_margin_arr <= min_scaling_margin_overall + 2.5)
+        if near_idxs.size > 0:
+            k_win_lo = max(0, int(near_idxs[0]) - 5)
+            k_win_hi = min(num_steps - 1, int(near_idxs[-1]) + 5)
+            y_win = y_history[:, k_win_lo].copy()
+            ok_w0, _, s_w_cur, prev_w_margins = validate_and_record_accepted(y_win)
+            if ok_w0:
+                def _rhs_win(t_s: float, y: NDArray[np.float64]) -> NDArray[np.float64]:
+                    dy, overflow = evaluate_rhs_trial(t_s, y)
+                    if overflow:
+                        raise _TrialStageOverflowError
+                    return dy
+
+                for kw in range(k_win_lo, k_win_hi):
+                    ta_w = float(time_s[kw])
+                    tb_w = float(time_s[kw + 1])
+                    try:
+                        st_w = RK45(
+                            _rhs_win,
+                            ta_w,
+                            y_win,
+                            tb_w,
+                            max_step=min(tb_w - ta_w, 0.25),
+                            rtol=1.0e-9,
+                            atol=1.0e-11,
+                        )
+                    except _TrialStageOverflowError:
+                        break
+                    win_fault = False
+                    while st_w.status == "running":
+                        tp_w = float(st_w.t)
+                        dh_p_w = float(st_w.f[_IDX_H_1])
+                        try:
+                            st_w.step()
+                        except _TrialStageOverflowError:
+                            win_fault = True
+                            break
+                        if st_w.status == "failed":
+                            win_fault = True
+                            break
+                        tn_w = float(st_w.t)
+                        yn_w = np.asarray(st_w.y, dtype=_F8_LE)
+                        dh_n_w = float(st_w.f[_IDX_H_1])
+                        ok_we, _, s_we, end_w_m = validate_and_record_accepted(
+                            yn_w, allow_fsal_cache=True, skip_safe_cascade=True
+                        )
+                        if not ok_we:
+                            win_fault = True
+                            break
+                        dn_w = st_w.dense_output()
+                        ym_w = np.asarray(dn_w(0.5 * (tp_w + tn_w)), dtype=_F8_LE)
+                        ok_wm, t_wm, _, mid_w_m = validate_and_record_accepted(
+                            ym_w, skip_safe_cascade=True
+                        )
+                        if not ok_wm:
+                            win_fault = True
+                            break
+
+                        def _eval_win_u(
+                            u_q: float,
+                            d_fn: Any = dn_w,
+                            ta_s: float = tp_w,
+                            dt_s_step: float = tn_w - tp_w,
+                        ) -> NDArray[np.float64]:
+                            return np.asarray(d_fn(ta_s + u_q * dt_s_step), dtype=_F8_LE)
+
+                        ok_wt, _ = refine_accepted_step_margins(
+                            s_w_cur,
+                            s_we,
+                            t_wm,
+                            prev_w_margins,
+                            mid_w_m,
+                            end_w_m,
+                            dh_p_w,
+                            dh_n_w,
+                            _eval_win_u,
+                        )
+                        if not ok_wt:
+                            win_fault = True
+                            break
+                        y_win = yn_w
+                        s_w_cur = s_we
+                        prev_w_margins = end_w_m
+                    if win_fault:
+                        break
+
+                stage_profiles = tuple(
+                    StageProfileEntry(
+                        stage_index=entry.stage_index,
+                        t_k_peak=entry.t_k_peak,
+                        t_v_peak=entry.t_v_peak,
+                        bpe_peak_k=entry.bpe_peak_k,
+                        salinity_peak_kg_kg=entry.salinity_peak_kg_kg,
+                        min_scaling_margin_k=traj_stage_min_margin[idx_p],
+                        m_distillate_kg=entry.m_distillate_kg,
+                    )
+                    for idx_p, entry in enumerate(stage_profiles)
+                )
+                min_scaling_margin_overall = min(
+                    entry.min_scaling_margin_k for entry in stage_profiles
+                )
 
     # First-Law energy split & scoped Second-Law diagnostics (signed, unclamped)
     w_rev_bench = m_d_total * w_min_separation_j_kg(t_sea, s_sea, config.recovery_ratio)

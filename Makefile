@@ -9,8 +9,14 @@
 PHYSICAL_CORES := 2
 NODE_OPTIONS := --max-old-space-size=2048
 # Mojo 1.3.0 rejects `--target-cpu native` ("unknown target CPU 'native'").
-# `skylake` explicitly targets Kaby Lake x86-64-v3 (256-bit AVX2 + FMA, 0 AVX-512 zmm).
+# On x86_64 hosts, default to `skylake` for Kaby Lake x86-64-v3 (256-bit AVX2 + FMA,
+# 0 AVX-512 zmm). On non-x86_64 hosts (e.g., arm64), omit `--target-cpu` unless
+# MOJO_TARGET_CPU is explicitly overridden (resolves TD-03).
+HOST_ARCH := $(shell uname -m)
+ifeq ($(HOST_ARCH),x86_64)
 MOJO_TARGET_CPU ?= skylake
+endif
+MOJO_TARGET_CPU_FLAG := $(if $(MOJO_TARGET_CPU),--target-cpu $(MOJO_TARGET_CPU),)
 
 MOJO_SRC := src/mojo/tribikos_kernels.mojo
 MOJO_SO := src/tribikos/tribikos_kernels.so
@@ -34,9 +40,9 @@ build-mojo:
 	@if [ ! -f "$(MOJO_SRC)" ]; then \
 		echo "Skipping build-mojo: $(MOJO_SRC) is scheduled for Milestone 2.5."; \
 	else \
-		uv run mojo build "$(MOJO_SRC)" \
+		uv run --no-sync mojo build "$(MOJO_SRC)" \
 			--emit shared-lib \
-			--target-cpu "$(MOJO_TARGET_CPU)" \
+			$(MOJO_TARGET_CPU_FLAG) \
 			-o "$(MOJO_SO)"; \
 	fi
 

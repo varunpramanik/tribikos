@@ -1026,7 +1026,8 @@ def solve_med_cascade(
             compute_scaling=compute_scaling,
         )
 
-    # 5. Recompute final properties if fixed-point converged; else run exact bracketed shooting
+    # 5. Recompute final properties & verify full closure before accepting fixed-point;
+    # hand off cleanly to exact bracketed shooting if any invariant fails.
     if fp_ok:
         prof_final = _compute_normalized_profile(t_k, s, recovery_ratio)
         if prof_final is None:
@@ -1034,12 +1035,39 @@ def solve_med_cascade(
         else:
             x_cur, y_cur, bpe_cur, t_v_cur, latent_cur = prof_final
             if (
-                any(xi <= 0.0 for xi in x_cur)
-                or any(yi <= 0.0 for yi in y_cur)
+                any(xi <= 0.0 or not math.isfinite(xi) for xi in x_cur)
+                or any(yi <= 0.0 or not math.isfinite(yi) for yi in y_cur)
                 or any(t_v_cur[i - 1] <= t_k[i] for i in range(1, n_stages))
                 or t_v_cur[n_stages - 1] <= t_sea_k
+                or abs(sum(x_cur) - recovery_ratio) > 1.0e-7
             ):
                 fp_ok = False
+            else:
+                dt_avail_fin = dt_total - sum(bpe_cur)
+                sum_r_fin = sum(
+                    x_cur[i]
+                    * latent_cur[i]
+                    * (inv_ua_wall if i < n_stages - 1 else inv_ua_hull)
+                    for i in range(n_stages)
+                )
+                if dt_avail_fin <= 0.0 or sum_r_fin <= 0.0:
+                    fp_ok = False
+                else:
+                    m_dot_f = dt_avail_fin / sum_r_fin
+                    if not math.isfinite(m_dot_f) or m_dot_f <= 0.0:
+                        fp_ok = False
+                    else:
+                        for i in range(1, n_stages):
+                            q_w_i = m_dot_f * x_cur[i - 1] * latent_cur[i - 1]
+                            q_w_cond = ua_wall * (t_v_cur[i - 1] - t_k[i])
+                            if abs(q_w_i - q_w_cond) > 1.0e-6 * max(q_w_i, 1.0):
+                                fp_ok = False
+                                break
+                        if fp_ok:
+                            q_h = m_dot_f * x_cur[n_stages - 1] * latent_cur[n_stages - 1]
+                            q_h_cond = ua_hull * (t_v_cur[n_stages - 1] - t_sea_k)
+                            if abs(q_h - q_h_cond) > 1.0e-6 * max(q_h, 1.0):
+                                fp_ok = False
 
     if not fp_ok:
         shoot_code, m_dot_f, x_cur, y_cur, t_k, s, bpe_cur, t_v_cur, latent_cur = (
