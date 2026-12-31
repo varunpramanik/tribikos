@@ -23,6 +23,7 @@ import type {
   SimulationConfig,
   SweepResponse,
 } from "./types/api";
+import type { ImportedBuoyAngles } from "./utils/explainerMath";
 import { configMatchesPreset } from "./utils/format";
 
 const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
@@ -58,9 +59,22 @@ const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
   peak_dhi_w_m2: 110.0,
 };
 
-function sweepFingerprint(cfg: SimulationConfig, romSummary: ActiveROMSummary | null): string {
+function sweepFingerprint(
+  cfg: SimulationConfig,
+  romSummary: ActiveROMSummary | null,
+  romRevision: number,
+): string {
   const { n_stages: _n, concentration_ratio: _c, ...rest } = cfg;
-  return JSON.stringify({ rest, rom: romSummary });
+  return JSON.stringify({
+    rest,
+    romRevision,
+    rom: romSummary
+      ? {
+          revision: romSummary.revision,
+          sha256_short: romSummary.sha256_short,
+        }
+      : null,
+  });
 }
 
 export default function App() {
@@ -205,7 +219,7 @@ export default function App() {
     };
   }, [config, engine, romRevision, initialized]);
 
-  // Cancel any in-flight benchmark and invalidate speedup badge on config/ROM/engine change or unmount (B1)
+  // Cancel any in-flight benchmark and invalidate speedup badge on config/ROM/engine change or unmount
   useEffect(() => {
     benchAbortRef.current?.abort();
     benchAbortRef.current = null;
@@ -223,10 +237,21 @@ export default function App() {
   }, []);
 
   const currentSweepFp = useMemo(
-    () => sweepFingerprint(config, activeRom),
-    [config, activeRom],
+    () => sweepFingerprint(config, activeRom, romRevision),
+    [config, activeRom, romRevision],
   );
   const sweepStale = sweepFingerprintVal !== null && sweepFingerprintVal !== currentSweepFp;
+
+  const clearAndCancelSweep = useCallback(() => {
+    sweepAbortRef.current?.abort();
+    sweepAbortRef.current = null;
+    sweepReqIdRef.current += 1;
+    setSweepLoading(false);
+    setSweep(null);
+    setSweepFingerprintVal(null);
+    setSweepError(null);
+    autoSweepTriggeredForRef.current = null;
+  }, []);
 
   // 3. On-demand 2D Trade-Space Sweep
   const runSweep = useCallback(
@@ -258,7 +283,9 @@ export default function App() {
         .then((res) => {
           if (sweepReqIdRef.current !== reqId) return;
           setSweep(res);
-          setSweepFingerprintVal(sweepFingerprint(config, res.active_rom_summary));
+          setSweepFingerprintVal(
+            sweepFingerprint(config, res.active_rom_summary, romRevision),
+          );
           setSweepLoading(false);
         })
         .catch((err: unknown) => {
@@ -273,14 +300,15 @@ export default function App() {
           setSweepLoading(false);
         });
     },
-    [config, engine, health?.physical_cores_default],
+    [config, engine, health?.physical_cores_default, romRevision],
   );
 
-  // Auto-trigger sweep ONCE when Tab 3 opens on a preset in mojo mode (never on slider drag)
+  // Auto-trigger sweep ONCE when Tab 3 opens on a preset in mojo mode (never on slider drag or mid-ROM swap)
   useEffect(() => {
     if (
       activeTab === "exergy" &&
       initialized &&
+      !romBusy &&
       engine === "mojo" &&
       (health?.mojo_available ?? true) &&
       activePresetId !== null &&
@@ -293,6 +321,7 @@ export default function App() {
   }, [
     activeTab,
     initialized,
+    romBusy,
     engine,
     health?.mojo_available,
     activePresetId,
@@ -324,7 +353,6 @@ export default function App() {
           pythonMs: py.solve_time_ms,
           speedup,
         });
-        // Keep active engine response synchronized only if no newer simulation started
         if (simReqIdRef.current === startSimReqId) {
           setSimulation(engineRef.current === "mojo" ? mj : py);
         }
@@ -347,28 +375,33 @@ export default function App() {
     })();
   }, [config, isBenchmarking]);
 
-  // 5. ROM upload & reset
-  const handleUploadRom = useCallback(async (rom: HydrodynamicROM) => {
-    setRomBusy(true);
-    setRomError(null);
-    try {
-      const resp = await postRom(rom);
-      setActiveRom(resp.summary);
-      setRomRevision((r) => r + 1);
-    } catch (err) {
-      setRomError(
-        err instanceof ApiError
-          ? `HTTP ${err.status}: ${err.detail}`
-          : err instanceof Error
-            ? err.message
-            : "ROM upload failed",
-      );
-    } finally {
-      setRomBusy(false);
-    }
-  }, []);
+  // 5. ROM upload & reset (aborts & invalidates any prior/in-flight 2D sweep immediately)
+  const handleUploadRom = useCallback(
+    async (rom: HydrodynamicROM) => {
+      clearAndCancelSweep();
+      setRomBusy(true);
+      setRomError(null);
+      try {
+        const resp = await postRom(rom);
+        setActiveRom(resp.summary);
+        setRomRevision((r) => r + 1);
+      } catch (err) {
+        setRomError(
+          err instanceof ApiError
+            ? `HTTP ${err.status}: ${err.detail}`
+            : err instanceof Error
+              ? err.message
+              : "ROM upload failed",
+        );
+      } finally {
+        setRomBusy(false);
+      }
+    },
+    [clearAndCancelSweep],
+  );
 
   const handleResetRom = useCallback(async () => {
+    clearAndCancelSweep();
     setRomBusy(true);
     setRomError(null);
     try {
@@ -380,7 +413,7 @@ export default function App() {
     } finally {
       setRomBusy(false);
     }
-  }, []);
+  }, [clearAndCancelSweep]);
 
   const handlePatchConfig = useCallback((patch: Partial<SimulationConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -398,18 +431,24 @@ export default function App() {
     }));
   }, []);
 
-  const currentBuoyAngles = useMemo(
-    () => ({
-      thetaMaxDeg: simulation?.optics_wave.theta_max_deg ?? 10,
-      tpS: config.tp_s,
-      acceptHalfDeg: simulation?.optics_wave.theta_accept_deg ?? 11.5,
-    }),
-    [simulation?.optics_wave.theta_max_deg, simulation?.optics_wave.theta_accept_deg, config.tp_s],
+  // Single-response full-precision buoy angles for the Wave-Pitch Explainer
+  const currentBuoyAngles = useMemo<ImportedBuoyAngles | null>(
+    () =>
+      simulation
+        ? {
+            thetaMaxDeg: simulation.optics_wave.theta_max_deg,
+            tpS: simulation.config.tp_s,
+            acceptHalfDeg: simulation.optics_wave.theta_accept_deg,
+            sigmaBeamRad: simulation.config.sigma_beam_rad,
+            concentrationRatio: simulation.config.concentration_ratio,
+          }
+        : null,
+    [simulation],
   );
 
   return (
-    <div className="flex min-h-dvh flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Zone 1: Top Header & Primary KPI Strip */}
+    <div className="flex min-h-dvh lg:h-dvh lg:overflow-hidden flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]">
+      {/* Zone 1: Top Header & Primary KPI Strip (pinned on desktop >= 1024px) */}
       <TopHeader
         health={health}
         engine={engine}
@@ -427,8 +466,8 @@ export default function App() {
         apiError={apiError}
       />
 
-      {/* Zones 2, 3 & 4: Responsive 3-Column Engineering Workbench */}
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[292px_1fr] min-h-0">
+      {/* Zones 2, 3 & 4: Bounded Desktop 3-Column Engineering Workbench */}
+      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[292px_1fr] min-h-0 lg:overflow-hidden">
         {/* Zone 2: Left Control Rail */}
         <ControlRail
           config={config}
@@ -441,7 +480,7 @@ export default function App() {
         />
 
         {/* Zone 3 + Zone 4 inside semantic <main> landmark */}
-        <main className="grid grid-cols-1 lg:grid-cols-[minmax(300px,372px)_1fr] min-h-0 min-w-0">
+        <main className="grid grid-cols-1 lg:grid-cols-[minmax(310px,384px)_1fr] min-h-0 min-w-0 lg:overflow-hidden">
           {/* Zone 3: Center Interactive Buoy Schematic */}
           <BuoySchematic
             simulation={simulation}

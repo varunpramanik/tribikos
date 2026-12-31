@@ -29,6 +29,11 @@ SolverStatusLabel = Literal[
     "OK",
     "DORMANT_OR_BPE_CHOKED",
 ]
+CenterRayAlignmentRegime = Literal[
+    "ALWAYS_INSIDE_CONE",
+    "SOMETIMES_INSIDE_CONE",
+    "OUTSIDE_CONE_THROUGHOUT",
+]
 
 MAX_SWEEP_CELLS: int = 400
 
@@ -38,6 +43,8 @@ class ActiveROMSummary(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    revision: int = Field(..., ge=0)
+    sha256_short: str = Field(..., min_length=16, max_length=16)
     format_version: int
     description: str
     t_n_pitch_s: FiniteFloat
@@ -136,6 +143,10 @@ class SimulationKPIs(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    # Completion & conservation verdict
+    is_partial: bool
+    audit_passed: bool | None
+
     # Base-SI quantities
     m_distillate_total_kg: FiniteFloat
     gor: FiniteFloat
@@ -153,8 +164,10 @@ class SimulationKPIs(BaseModel):
     ffi_abi_version_echo: int
 
     # Single-boundary display-unit conversions (RHO_DISTILLATE_REF_KG_M3 = 998.2336)
-    yield_liters_day: FiniteFloat
-    specific_yield_l_m2_day: FiniteFloat
+    yield_liters: FiniteFloat
+    specific_yield_l_m2: FiniteFloat
+    yield_liters_day: FiniteFloat | None
+    specific_yield_l_m2_day: FiniteFloat | None
     specific_thermal_energy_kwh_m3: FiniteFloat | None
     t_1_peak_c: FiniteFloat
     s_max_g_kg: FiniteFloat
@@ -165,11 +178,11 @@ class SimulationKPIs(BaseModel):
     sampled_min_scaling_margin_k: FiniteFloat
     limiting_stage_index: int = Field(..., ge=1, le=MAX_STAGES)
     alkaline_scale_advisory: bool
-    borderline_refined: bool
+    near_scaling_threshold: bool
 
 
 class DiurnalTelemetry(BaseModel):
-    """Tab 1 — 24-Hr diurnal dynamics time-series payload."""
+    """Tab 1 — Diurnal dynamics time-series payload."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -208,7 +221,8 @@ class StageWaterfallItem(BaseModel):
     stage_scaling_status: ScalingStatus
     alkaline_scale_advisory: bool
     m_distillate_kg: FiniteFloat
-    yield_liters_day: FiniteFloat
+    yield_liters: FiniteFloat
+    yield_liters_day: FiniteFloat | None
     q_wall_in_peak_w: FiniteFloat
     q_condense_out_peak_w: FiniteFloat
     prescribed_area_m2: FiniteFloat
@@ -223,6 +237,7 @@ class StageCascadeWaterfall(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    is_partial: bool
     k_peak: int = Field(..., ge=0)
     t_peak_s: FiniteFloat
     t_peak_hours: FiniteFloat
@@ -240,6 +255,9 @@ class EnergyExergyBreakdown(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    is_partial: bool
+    energy_balance_closed: bool
+    exergy_loss_1_available: bool
     e_ap_inc_j: FiniteFloat
     e_loss_opt_j: FiniteFloat
     q_solar_total_j: FiniteFloat
@@ -248,10 +266,10 @@ class EnergyExergyBreakdown(BaseModel):
     delta_h_streams_net_j: FiniteFloat
     delta_h_1_j: FiniteFloat
     exergy_thermal_in_j: FiniteFloat
-    exergy_loss_1_j: FiniteFloat
+    exergy_loss_1_j: FiniteFloat | None
     w_min_sep_j_kg: FiniteFloat
     w_rev_bench_j: FiniteFloat
-    exergy_unalloc_j: FiniteFloat
+    exergy_unalloc_j: FiniteFloat | None
 
 
 class OpticsWaveTelemetry(BaseModel):
@@ -264,6 +282,18 @@ class OpticsWaveTelemetry(BaseModel):
     theta_accept_deg: FiniteFloat
     theta_max_rad: FiniteFloat
     theta_max_deg: FiniteFloat
+    reference_time_s: FiniteFloat
+    reference_time_hours: FiniteFloat
+    reference_label: str
+    reference_solar_zenith_rad: FiniteFloat
+    reference_solar_zenith_deg: FiniteFloat
+    pointing_bias_rad: FiniteFloat
+    pointing_bias_deg: FiniteFloat
+    pointing_error_min_rad: FiniteFloat
+    pointing_error_min_deg: FiniteFloat
+    pointing_error_max_rad: FiniteFloat
+    pointing_error_max_deg: FiniteFloat
+    center_ray_alignment_regime: CenterRayAlignmentRegime
     wave_averaged_capture_noon: FiniteFloat
     focal_spill_warning: bool
     active_rom_summary: ActiveROMSummary | None = None
@@ -277,6 +307,14 @@ class SimulateResponse(BaseModel):
     engine: EngineName
     solve_time_ms: FiniteFloat
     rho_distillate_ref_kg_m3: FiniteFloat = RHO_DISTILLATE_REF_KG_M3
+    horizon_duration_s: FiniteFloat
+    completed_duration_s: FiniteFloat
+    is_standard_24h: bool
+    run_completed: bool
+    first_failed_step_index: int | None
+    first_failed_time_s: FiniteFloat | None
+    first_failed_time_hours: FiniteFloat | None
+    last_valid_step_index: int | None
     config: SimulationConfig
     kpis: SimulationKPIs
     diurnal: DiurnalTelemetry
@@ -345,22 +383,27 @@ class SweepResponse(BaseModel):
     solve_time_ms: FiniteFloat
     num_workers_used: int = Field(..., ge=1, le=PHYSICAL_CORES_DEFAULT)
     grid_cells: int = Field(..., ge=1)
+    horizon_duration_s: FiniteFloat
+    is_standard_24h: bool
+    infeasible_cell_count: int = Field(..., ge=0)
     stages: list[int]
     concentrations: list[FiniteFloat]
     aperture_area_m2: FiniteFloat
     rho_distillate_ref_kg_m3: FiniteFloat = RHO_DISTILLATE_REF_KG_M3
 
-    # Base-SI planes [len(stages)][len(concentrations)]
-    m_distillate_kg: list[list[FiniteFloat]]
-    gor: list[list[FiniteFloat]]
-    t_k_1_peak: list[list[FiniteFloat]]
-    min_scaling_margin_k: list[list[FiniteFloat]]
+    # Base-SI planes [len(stages)][len(concentrations)] (None where cell_status_code == -1)
+    m_distillate_kg: list[list[FiniteFloat | None]]
+    gor: list[list[FiniteFloat | None]]
+    t_k_1_peak: list[list[FiniteFloat | None]]
+    min_scaling_margin_k: list[list[FiniteFloat | None]]
     cell_status_code: list[list[int]]
 
     # Single-boundary display planes [len(stages)][len(concentrations)]
-    yield_liters_day: list[list[FiniteFloat]]
-    specific_yield_l_m2_day: list[list[FiniteFloat]]
-    t_1_peak_c: list[list[FiniteFloat]]
+    yield_liters: list[list[FiniteFloat | None]]
+    specific_yield_l_m2: list[list[FiniteFloat | None]]
+    yield_liters_day: list[list[FiniteFloat | None]]
+    specific_yield_l_m2_day: list[list[FiniteFloat | None]]
+    t_1_peak_c: list[list[FiniteFloat | None]]
 
     active_rom_summary: ActiveROMSummary | None = None
 
@@ -369,6 +412,7 @@ __all__ = [
     "FiniteFloat",
     "EngineName",
     "SolverStatusLabel",
+    "CenterRayAlignmentRegime",
     "MAX_SWEEP_CELLS",
     "ActiveROMSummary",
     "ROMStatusResponse",

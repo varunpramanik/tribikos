@@ -58,7 +58,7 @@ export function ControlRail({
   return (
     <aside
       aria-label="Engineering parameters"
-      className="flex flex-col gap-3 overflow-y-auto border-r border-slate-800/90 bg-[#0b1222]/90 p-3.5"
+      className="flex flex-col gap-3 min-h-0 overflow-y-auto border-r border-slate-800/90 bg-[#0b1222]/90 p-3.5"
     >
       <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
         <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -318,8 +318,9 @@ export function ControlRail({
               {activeRom.description || "Uploaded rom_hydrodynamics.json"}
             </div>
             <div className="font-mono-num text-[10px] text-emerald-300/80 mt-0.5">
+              rev #{activeRom.revision} ({activeRom.sha256_short.slice(0, 8)}) ·{" "}
               {activeRom.num_points} pts · T ∈ [{activeRom.period_min_s.toFixed(1)},{" "}
-              {activeRom.period_max_s.toFixed(1)}] s · Tₙ={activeRom.t_n_pitch_s}s
+              {activeRom.period_max_s.toFixed(1)}] s · T<sub>n</sub>={activeRom.t_n_pitch_s}s
             </div>
           </div>
         )}

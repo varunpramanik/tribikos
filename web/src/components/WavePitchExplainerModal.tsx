@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Compass, Pause, Play, RotateCcw, Sparkles, X } from "lucide-react";
+import { AlertTriangle, Compass, Pause, Play, RotateCcw, Sparkles, X } from "lucide-react";
 import {
+  DEFAULT_SIGMA_BEAM_RAD,
+  EXPLAINER_ACCEPT_MAX_DEG,
+  EXPLAINER_ACCEPT_MIN_DEG,
+  EXPLAINER_THETA_MAX_MAX_DEG,
+  EXPLAINER_THETA_MAX_MIN_DEG,
+  EXPLAINER_TP_MAX_S,
+  EXPLAINER_TP_MIN_S,
   evaluateWavePitchComparison,
   instantaneousPitchState,
+  validateImportedBuoyAngles,
+  type ImportedBuoyAngles,
   type TimeInterval,
 } from "../utils/explainerMath";
 import { SliderField } from "./SliderField";
@@ -10,11 +19,7 @@ import { SliderField } from "./SliderField";
 interface WavePitchExplainerModalProps {
   open: boolean;
   onClose: () => void;
-  currentBuoyAngles: {
-    thetaMaxDeg: number;
-    tpS: number;
-    acceptHalfDeg: number;
-  };
+  currentBuoyAngles: ImportedBuoyAngles | null;
 }
 
 interface MiniBuoyProps {
@@ -45,10 +50,13 @@ function ExplainerBuoySvg({
   const focalX = 150;
   const focalY = 158;
   const waterlineY = 168;
-  const coneLen = 126;
-  const halfRad = (Math.min(45, acceptHalfDeg) * Math.PI) / 180;
-  const dx = Math.sin(halfRad) * coneLen;
-  const dy = Math.cos(halfRad) * coneLen;
+
+  // Exact true-angle circular-sector acceptance cone supporting up to 90° (180° hemisphere at C = 1x)
+  const coneLen = 114;
+  const halfRad = (Math.max(0.2, Math.min(90, acceptHalfDeg)) * Math.PI) / 180;
+  const sx = coneLen * Math.sin(halfRad);
+  const sy = coneLen * Math.cos(halfRad);
+  const coneSectorPath = `M ${focalX} ${focalY} L ${(focalX - sx).toFixed(2)} ${(focalY - sy).toFixed(2)} A ${coneLen} ${coneLen} 0 0 1 ${(focalX + sx).toFixed(2)} ${(focalY - sy).toFixed(2)} Z`;
 
   // Stationary Sun orb & principal incident Sun ray terminating at exact focal vertex (focalX, focalY)
   const sunRad = (sunAngleDeg * Math.PI) / 180;
@@ -90,7 +98,7 @@ function ExplainerBuoySvg({
 
       <svg
         role="img"
-        aria-label={`${title}: hull pitch ${pitchDeg.toFixed(1)} degrees, optical axis ${axisAngleDeg.toFixed(1)} degrees, Sun at ${sunAngleDeg.toFixed(1)} degrees, off-axis error ${offAxisErrDeg.toFixed(1)} degrees, currently ${aligned ? "aligned" : "off-axis"}`}
+        aria-label={`${title}: hull pitch ${pitchDeg.toFixed(1)} degrees, optical axis ${axisAngleDeg.toFixed(1)} degrees, Sun at ${sunAngleDeg.toFixed(1)} degrees, acceptance half-angle ${acceptHalfDeg.toFixed(2)} degrees, off-axis error ${offAxisErrDeg.toFixed(1)} degrees, currently ${aligned ? "aligned" : "off-axis"}`}
         viewBox="0 0 300 220"
         className="w-full h-[205px] select-none rounded-lg overflow-hidden"
       >
@@ -196,20 +204,8 @@ function ExplainerBuoySvg({
           />
           {[36, 41].map((dyFin) => (
             <g key={dyFin}>
-              <rect
-                x={focalX - 23}
-                y={focalY + dyFin}
-                width="7"
-                height="2"
-                fill="#0284c7"
-              />
-              <rect
-                x={focalX + 16}
-                y={focalY + dyFin}
-                width="7"
-                height="2"
-                fill="#0284c7"
-              />
+              <rect x={focalX - 23} y={focalY + dyFin} width="7" height="2" fill="#0284c7" />
+              <rect x={focalX + 16} y={focalY + dyFin} width="7" height="2" fill="#0284c7" />
             </g>
           ))}
           {/* Open V-truss struts + thin horizontal heave-damping plate */}
@@ -230,10 +226,10 @@ function ExplainerBuoySvg({
           />
         </g>
 
-        {/* Flat-Top Fresnel/CPC Funnel, Optical Axis Centerline & ±Δ° Acceptance Cone anchored at (focalX, focalY) */}
+        {/* Flat-Top Fresnel/CPC Funnel, Optical Axis & True-Angle Circular Sector ±Δ° Cone anchored at (focalX, focalY) */}
         <g transform={`rotate(${axisAngleDeg.toFixed(2)}, ${focalX}, ${focalY})`}>
-          <polygon
-            points={`${focalX},${focalY} ${(focalX - dx).toFixed(2)},${(focalY - dy).toFixed(2)} ${(focalX + dx).toFixed(2)},${(focalY - dy).toFixed(2)}`}
+          <path
+            d={coneSectorPath}
             fill={aligned ? "#fbbf24" : accentHex}
             fillOpacity={aligned ? "0.34" : "0.14"}
             stroke={aligned ? "#fde047" : accentHex}
@@ -315,7 +311,7 @@ function ExplainerBuoySvg({
         />
       </svg>
 
-      {/* Clean HTML Monospace Footer Bar (zero SVG hull-over-text collision) */}
+      {/* Clean HTML Monospace Footer Bar */}
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-slate-900/75 px-2.5 py-1 font-mono-num text-[11px]">
         <span className="text-slate-400">
           Hull Pitch:{" "}
@@ -382,7 +378,6 @@ function TimelineBar({
             />
           );
         })}
-        {/* Turnaround markers at T/4 (+Θmax) and 3T/4 (-Θmax) */}
         <div
           className="absolute top-0 bottom-0 w-px bg-slate-500/50"
           style={{ left: "25%" }}
@@ -393,7 +388,6 @@ function TimelineBar({
           style={{ left: "75%" }}
           title="Trough −Θ_max turnaround (slowest pitch speed)"
         />
-        {/* Live playhead */}
         <div
           className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_#fff]"
           style={{ left: `${playheadPct}%` }}
@@ -415,6 +409,8 @@ export function WavePitchExplainerModal({
   const [sunAngleDeg, setSunAngleDeg] = useState(30);
   const [acceptHalfDeg, setAcceptHalfDeg] = useState(4);
   const [tpS, setTpS] = useState(14);
+  const [sigmaBeamRad, setSigmaBeamRad] = useState(DEFAULT_SIGMA_BEAM_RAD);
+  const [importError, setImportError] = useState<string | null>(null);
 
   // Respect prefers-reduced-motion on initial playback state
   const [isPlaying, setIsPlaying] = useState(() => {
@@ -506,8 +502,9 @@ export function WavePitchExplainerModal({
         thetaMaxDeg,
         sunAngleDeg,
         acceptHalfDeg,
+        sigmaBeamRad,
       }),
-    [tpS, thetaMaxDeg, sunAngleDeg, acceptHalfDeg],
+    [tpS, thetaMaxDeg, sunAngleDeg, acceptHalfDeg, sigmaBeamRad],
   );
 
   const pitchState = instantaneousPitchState(timeS, tpS, thetaMaxDeg);
@@ -522,27 +519,36 @@ export function WavePitchExplainerModal({
   const isTurnaroundDwell = !isCalm && speedPct < 35;
 
   function loadHighPitchReversal() {
+    setImportError(null);
     setThetaMaxDeg(30);
     setSunAngleDeg(30);
     setAcceptHalfDeg(4);
     setTpS(14);
+    setSigmaBeamRad(DEFAULT_SIGMA_BEAM_RAD);
     setTimeS(0);
   }
 
   function loadModeratePitchNormal() {
+    setImportError(null);
     setThetaMaxDeg(5);
     setSunAngleDeg(30);
     setAcceptHalfDeg(4);
     setTpS(14);
+    setSigmaBeamRad(DEFAULT_SIGMA_BEAM_RAD);
     setTimeS(0);
   }
 
   function loadCurrentBuoy() {
-    setThetaMaxDeg(Math.min(45, Math.max(0, Number(currentBuoyAngles.thetaMaxDeg.toFixed(1)))));
-    setTpS(Math.min(20, Math.max(6, Number(currentBuoyAngles.tpS.toFixed(1)))));
-    setAcceptHalfDeg(
-      Math.min(25, Math.max(2, Number(currentBuoyAngles.acceptHalfDeg.toFixed(1)))),
-    );
+    const validated = validateImportedBuoyAngles(currentBuoyAngles);
+    if (!validated.ok) {
+      setImportError(validated.reason);
+      return;
+    }
+    setImportError(null);
+    setThetaMaxDeg(validated.values.thetaMaxDeg);
+    setTpS(validated.values.tpS);
+    setAcceptHalfDeg(validated.values.acceptHalfDeg);
+    setSigmaBeamRad(validated.values.sigmaBeamRad);
     setTimeS(0);
   }
 
@@ -565,7 +571,8 @@ export function WavePitchExplainerModal({
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               A rocking buoy whips fastest through its upright center (0°) and slows nearly to a
-              stop at each wave turnaround (±Θₘₐₓ). Your main workbench simulation remains untouched.
+              stop at each wave turnaround (±Θ<sub>max</sub>). Your main workbench simulation
+              remains untouched.
             </p>
           </div>
         </div>
@@ -583,41 +590,67 @@ export function WavePitchExplainerModal({
       {/* Scrollable Body */}
       <div className="overflow-y-auto p-5 space-y-4">
         {/* Preset Comparison Pills */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Compare Cases:
-          </span>
-          <button
-            type="button"
-            onClick={loadHighPitchReversal}
-            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-              thetaMaxDeg === 30 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
-                ? "border-amber-400/70 bg-amber-500/20 text-amber-100"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-400/60"
-            }`}
-          >
-            High-Pitch Reversal (±30°, Fixed Wins: 2.33 s vs 1.19 s)
-          </button>
-          <button
-            type="button"
-            onClick={loadModeratePitchNormal}
-            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-              thetaMaxDeg === 5 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
-                ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-100"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-400/60"
-            }`}
-          >
-            Moderate-Pitch Normal (±5°, Tracking Wins: 8.26 s vs 0.00 s)
-          </button>
-          <button
-            type="button"
-            onClick={loadCurrentBuoy}
-            className="inline-flex items-center gap-1 rounded-full border border-violet-400/50 bg-violet-950/60 px-3 py-1 text-xs font-medium text-violet-100 hover:bg-violet-900/70"
-          >
-            <Sparkles className="h-3 w-3" aria-hidden="true" />
-            Load Current Buoy Angles (Θ={currentBuoyAngles.thetaMaxDeg.toFixed(1)}°, Tₚ=
-            {currentBuoyAngles.tpS.toFixed(1)}s, ±{currentBuoyAngles.acceptHalfDeg.toFixed(1)}°)
-          </button>
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Compare Cases:
+            </span>
+            <button
+              type="button"
+              onClick={loadHighPitchReversal}
+              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                thetaMaxDeg === 30 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
+                  ? "border-amber-400/70 bg-amber-500/20 text-amber-100"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-400/60"
+              }`}
+            >
+              High-Pitch Reversal (±30°, Fixed Wins: 2.33 s vs 1.19 s)
+            </button>
+            <button
+              type="button"
+              onClick={loadModeratePitchNormal}
+              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                thetaMaxDeg === 5 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
+                  ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-100"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-400/60"
+              }`}
+            >
+              Moderate-Pitch Normal (±5°, Tracking Wins: 8.26 s vs 0.00 s)
+            </button>
+            <button
+              type="button"
+              disabled={!currentBuoyAngles}
+              onClick={loadCurrentBuoy}
+              className="inline-flex items-center gap-1 rounded-full border border-violet-400/50 bg-violet-950/60 px-3 py-1 text-xs font-medium text-violet-100 hover:bg-violet-900/70 disabled:opacity-50"
+            >
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              {currentBuoyAngles ? (
+                <>
+                  Load Current Buoy Angles (Θ={currentBuoyAngles.thetaMaxDeg.toFixed(2)}°, T
+                  <sub>p</sub>={currentBuoyAngles.tpS.toFixed(1)}s, ±
+                  {currentBuoyAngles.acceptHalfDeg.toFixed(2)}°)
+                </>
+              ) : (
+                "Load Current Buoy Angles (waiting for telemetry…)"
+              )}
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-400">
+            Sun zenith angle <span className="font-mono-num text-slate-300">θ_sun ({sunAngleDeg}°)</span>{" "}
+            remains an independent assumption so you can test the imported buoy optics at any Sun
+            elevation.
+          </p>
+          {importError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/60 bg-rose-950/70 px-3 py-2 text-xs text-rose-100"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong>Import declined (no silent clamping):</strong> {importError}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Synchronized Side-by-Side Animated Buoys */}
@@ -703,7 +736,8 @@ export function WavePitchExplainerModal({
             {/* Instantaneous Pitch & Angular Speed Meter */}
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <span className="font-mono-num text-slate-300">
-                t = <strong className="text-white">{timeS.toFixed(2)} s</strong> / {tpS.toFixed(1)} s
+                t = <strong className="text-white">{timeS.toFixed(2)} s</strong> / {tpS.toFixed(1)}{" "}
+                s
               </span>
               <span className="font-mono-num text-slate-300">
                 θ(t) ={" "}
@@ -787,27 +821,34 @@ export function WavePitchExplainerModal({
             />
             <div className="flex justify-between font-mono-num text-[10px] text-slate-500">
               <span>0 s (0° fast)</span>
-              <span>{(tpS * 0.25).toFixed(2)} s (+Θₘₐₓ slow dwell)</span>
+              <span>
+                {(tpS * 0.25).toFixed(2)} s (+Θ<sub>max</sub> slow dwell)
+              </span>
               <span>{(tpS * 0.5).toFixed(2)} s (0° fast)</span>
-              <span>{(tpS * 0.75).toFixed(2)} s (−Θₘₐₓ slow dwell)</span>
+              <span>
+                {(tpS * 0.75).toFixed(2)} s (−Θ<sub>max</sub> slow dwell)
+              </span>
               <span>{tpS.toFixed(1)} s</span>
             </div>
           </div>
         </div>
 
-        {/* Interactive Assumption Sliders */}
+        {/* Interactive Assumption Sliders (matching full ControlRail / SimulationConfig ranges) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
           <SliderField
             label="Pitch Amplitude"
             symbol="Θ_max"
             unit="°"
             value={thetaMaxDeg}
-            min={0}
-            max={45}
-            step={0.5}
-            decimals={1}
+            min={EXPLAINER_THETA_MAX_MIN_DEG}
+            max={EXPLAINER_THETA_MAX_MAX_DEG}
+            step={0.1}
+            decimals={2}
             tooltip="Sinusoidal wave-pitch amplitude ±Θ_max [0°–45°]."
-            onChange={setThetaMaxDeg}
+            onChange={(v) => {
+              setImportError(null);
+              setThetaMaxDeg(v);
+            }}
           />
           <SliderField
             label="Sun Zenith Angle"
@@ -819,7 +860,7 @@ export function WavePitchExplainerModal({
             step={1}
             decimals={0}
             accentColor="#fbbf24"
-            tooltip="Sun angle measured from vertical zenith [0°–60°]."
+            tooltip="Independent Sun angle measured from vertical zenith [0°–60°]."
             onChange={setSunAngleDeg}
           />
           <SliderField
@@ -827,26 +868,30 @@ export function WavePitchExplainerModal({
             symbol="±Δ"
             unit="°"
             value={acceptHalfDeg}
-            min={2}
-            max={25}
-            step={0.5}
-            decimals={1}
+            min={EXPLAINER_ACCEPT_MIN_DEG}
+            max={EXPLAINER_ACCEPT_MAX_DEG}
+            step={0.1}
+            decimals={2}
             accentColor="#a78bfa"
-            tooltip="Hard-cone half-angle Δ [2°–25°]. Maps to equivalent concentration C = 1 / sin(Δ)."
-            onChange={setAcceptHalfDeg}
+            tooltip="Hard-cone half-angle Δ [1°–90°]. Maps to equivalent concentration C = 1 / sin(Δ) (90° = 1× non-concentrating hemisphere)."
+            onChange={(v) => {
+              setImportError(null);
+              setAcceptHalfDeg(v);
+            }}
           />
           <SliderField
             label="Wave Period"
             symbol="T_p"
             unit="s"
             value={tpS}
-            min={6}
-            max={20}
+            min={EXPLAINER_TP_MIN_S}
+            max={EXPLAINER_TP_MAX_S}
             step={0.5}
             decimals={1}
             accentColor="#10b981"
-            tooltip="Regular sinusoidal wave period T_p [6–20 s]."
+            tooltip="Regular sinusoidal wave period T_p [2.0–30.0 s]."
             onChange={(v) => {
+              setImportError(null);
               setTpS(v);
               setTimeS((prev) => prev % v);
             }}
@@ -872,7 +917,7 @@ export function WavePitchExplainerModal({
             <p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
               Exact analytical <span className="font-mono-num">arcsin</span> integral (independent
               of animation frame rate) for a hard{" "}
-              <span className="font-mono-num">±{acceptHalfDeg}°</span> cutoff.
+              <span className="font-mono-num">±{acceptHalfDeg.toFixed(2)}°</span> cutoff.
             </p>
           </div>
 
@@ -893,7 +938,7 @@ export function WavePitchExplainerModal({
             <p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
               Matches solver 256-phase midpoint Gaussian <span className="font-mono-num">erf</span>{" "}
               optics (<span className="font-mono-num">C = {metrics.equivalentC.toFixed(2)}×</span>,{" "}
-              <span className="font-mono-num">σ_beam = 0.020 rad</span>).
+              <span className="font-mono-num">σ_beam = {sigmaBeamRad.toFixed(3)} rad</span>).
             </p>
           </div>
 

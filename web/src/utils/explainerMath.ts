@@ -1,12 +1,21 @@
 /**
- * Frame-rate-independent analytical wave-pitch alignment math and 256-phase
- * Gaussian beam-capture optics matching src/tribikos/physics/optics.py.
+ * Frame-rate-independent analytical wave-pitch alignment math, import validation,
+ * and 256-phase Gaussian beam-capture optics matching src/tribikos/physics/optics.py.
  */
 
 export const DEG_TO_RAD = Math.PI / 180;
 export const RAD_TO_DEG = 180 / Math.PI;
 export const WAVE_PHASE_QUADRATURE_POINTS = 256;
 export const DEFAULT_SIGMA_BEAM_RAD = 0.020;
+
+export const EXPLAINER_THETA_MAX_MIN_DEG = 0;
+export const EXPLAINER_THETA_MAX_MAX_DEG = 45;
+export const EXPLAINER_ACCEPT_MIN_DEG = 1;
+export const EXPLAINER_ACCEPT_MAX_DEG = 90;
+export const EXPLAINER_TP_MIN_S = 2;
+export const EXPLAINER_TP_MAX_S = 30;
+export const EXPLAINER_SIGMA_MIN_RAD = 0.005;
+export const EXPLAINER_SIGMA_MAX_RAD = 0.25;
 
 const INV_SQRT2 = 1 / Math.SQRT2;
 
@@ -21,6 +30,90 @@ const SIN_WAVE_PHASES_256: Float64Array = (() => {
 
 function clampUnit(x: number): number {
   return Math.max(-1, Math.min(1, x));
+}
+
+export interface ImportedBuoyAngles {
+  thetaMaxDeg: number;
+  tpS: number;
+  acceptHalfDeg: number;
+  sigmaBeamRad: number;
+  concentrationRatio?: number;
+}
+
+export type ValidateImportedAnglesResult =
+  | { ok: true; values: ImportedBuoyAngles }
+  | { ok: false; reason: string };
+
+/**
+ * Strictly validate buoy angles imported from a completed/current simulation response
+ * without silently clamping or rounding out-of-range values.
+ */
+export function validateImportedBuoyAngles(
+  input: ImportedBuoyAngles | null,
+): ValidateImportedAnglesResult {
+  if (input === null) {
+    return {
+      ok: false,
+      reason: "No simulation telemetry is loaded yet to import buoy angles from.",
+    };
+  }
+
+  const { thetaMaxDeg, tpS, acceptHalfDeg, sigmaBeamRad } = input;
+
+  if (
+    !Number.isFinite(thetaMaxDeg) ||
+    thetaMaxDeg < EXPLAINER_THETA_MAX_MIN_DEG ||
+    thetaMaxDeg > EXPLAINER_THETA_MAX_MAX_DEG
+  ) {
+    return {
+      ok: false,
+      reason: `Pitch amplitude Θ_max = ${thetaMaxDeg} ° is outside the explainer's supported [${EXPLAINER_THETA_MAX_MIN_DEG.toFixed(1)}, ${EXPLAINER_THETA_MAX_MAX_DEG.toFixed(1)}] ° range.`,
+    };
+  }
+
+  if (
+    !Number.isFinite(acceptHalfDeg) ||
+    acceptHalfDeg < EXPLAINER_ACCEPT_MIN_DEG ||
+    acceptHalfDeg > EXPLAINER_ACCEPT_MAX_DEG
+  ) {
+    return {
+      ok: false,
+      reason: `Acceptance half-angle Δ = ${acceptHalfDeg} ° is outside the explainer's supported [${EXPLAINER_ACCEPT_MIN_DEG.toFixed(1)}, ${EXPLAINER_ACCEPT_MAX_DEG.toFixed(1)}] ° range.`,
+    };
+  }
+
+  if (
+    !Number.isFinite(tpS) ||
+    tpS < EXPLAINER_TP_MIN_S ||
+    tpS > EXPLAINER_TP_MAX_S
+  ) {
+    return {
+      ok: false,
+      reason: `Wave period Tp = ${tpS} s is outside the explainer's supported [${EXPLAINER_TP_MIN_S.toFixed(1)}, ${EXPLAINER_TP_MAX_S.toFixed(1)}] s range.`,
+    };
+  }
+
+  if (
+    !Number.isFinite(sigmaBeamRad) ||
+    sigmaBeamRad < EXPLAINER_SIGMA_MIN_RAD ||
+    sigmaBeamRad > EXPLAINER_SIGMA_MAX_RAD
+  ) {
+    return {
+      ok: false,
+      reason: `Beam dispersion σ_beam = ${sigmaBeamRad} rad is outside the explainer's supported [${EXPLAINER_SIGMA_MIN_RAD}, ${EXPLAINER_SIGMA_MAX_RAD}] rad range.`,
+    };
+  }
+
+  return {
+    ok: true,
+    values: {
+      thetaMaxDeg,
+      tpS,
+      acceptHalfDeg,
+      sigmaBeamRad,
+      concentrationRatio: input.concentrationRatio,
+    },
+  };
 }
 
 /**
@@ -92,7 +185,6 @@ export function alignmentIntervalsS(
 
   const rawPhases: Array<[number, number]> = [];
 
-  // Positive sine half-cycle [0, pi]: Q1 [0, pi/2] ascending, Q2 [pi/2, pi] descending
   if (uHi > 0) {
     const pLo = Math.max(0, uLo);
     const pHi = uHi;
@@ -104,13 +196,12 @@ export function alignmentIntervalsS(
     }
   }
 
-  // Negative sine half-cycle [pi, 2*pi]: Q3 [pi, 3*pi/2] descending, Q4 [3*pi/2, 2*pi] ascending
   if (uLo < 0) {
     const nLo = uLo;
     const nHi = Math.min(0, uHi);
     if (nHi > nLo) {
-      const aLo = Math.asin(nLo); // negative
-      const aHi = Math.asin(nHi); // <= 0
+      const aLo = Math.asin(nLo);
+      const aHi = Math.asin(nHi);
       rawPhases.push([Math.PI - aHi, Math.PI - aLo]);
       rawPhases.push([2 * Math.PI + aLo, 2 * Math.PI + aHi]);
     }

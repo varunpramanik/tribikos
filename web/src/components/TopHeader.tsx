@@ -19,7 +19,7 @@ import type {
   ScalingStatus,
   SimulateResponse,
 } from "../types/api";
-import { formatFixed, formatMs, formatSigned } from "../utils/format";
+import { formatFixed, formatHoursHHMM, formatMs, formatSigned } from "../utils/format";
 
 export interface BenchmarkSnapshot {
   mojoMs: number;
@@ -74,8 +74,23 @@ export function TopHeader({
   const kpis = simulation?.kpis;
   const mojoAvailable = health ? health.mojo_available : true;
 
+  const isFailed = Boolean(
+    simulation && (!simulation.run_completed || simulation.kpis.solver_status_code === -1),
+  );
+  const isNon24hComplete = Boolean(
+    simulation && simulation.run_completed && !simulation.is_standard_24h,
+  );
+  const failHHMM = simulation
+    ? formatHoursHHMM(
+        simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
+      )
+    : "--:--";
+  const validHHMM = simulation
+    ? formatHoursHHMM(simulation.completed_duration_s / 3600)
+    : "--:--";
+
   return (
-    <header className="border-b border-slate-800/90 bg-[#0a1020]/95 px-4 py-2.5">
+    <header className="shrink-0 border-b border-slate-800/90 bg-[#0a1020]/95 px-4 py-2.5">
       {/* Row 1: Wordmark + Engine Switcher + Presets + Explainer Trigger */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Wordmark */}
@@ -201,7 +216,7 @@ export function TopHeader({
         </div>
       </div>
 
-      {/* Row 2: Scenario Preset Pills + Solve Progress Indicator */}
+      {/* Row 2: Scenario Preset Pills + Honest Non-Blocking Solve Progress Indicator */}
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
         <div
           role="group"
@@ -237,7 +252,6 @@ export function TopHeader({
           )}
         </div>
 
-        {/* Non-blocking solve progress indicator (Astra Watchout 1) */}
         <div className="flex items-center gap-2 min-h-[22px]">
           {isLoading && (
             <div
@@ -245,11 +259,7 @@ export function TopHeader({
               className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-950/60 px-2.5 py-0.5 text-[11px] text-cyan-200"
             >
               <Loader2 className="h-3 w-3 animate-spin text-cyan-300" aria-hidden="true" />
-              <span>
-                {isSlowSolve
-                  ? "Solving (borderline 0.25s scaling refinement / SciPy oracle in progress)…"
-                  : "Solving…"}
-              </span>
+              <span>{isSlowSolve ? "Still solving…" : "Solving…"}</span>
             </div>
           )}
         </div>
@@ -257,63 +267,135 @@ export function TopHeader({
 
       {/* Row 3: Primary KPI Strip */}
       <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        {/* KPI 1: Daily Freshwater Yield */}
-        <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3 py-2">
+        {/* KPI 1: Freshwater Yield (suppressed when run fails) */}
+        <div
+          className={`rounded-lg border px-3 py-2 ${
+            isFailed
+              ? "border-rose-500/50 bg-rose-950/35"
+              : "border-slate-800/90 bg-slate-900/70"
+          }`}
+        >
           <div className="flex items-center justify-between text-[11px] text-slate-400">
-            <span>Daily Freshwater Yield</span>
-            <Droplets className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-          </div>
-          <div className="mt-0.5 flex items-baseline gap-2">
-            <span className="font-mono-num text-lg font-bold text-slate-50">
-              {kpis ? formatFixed(kpis.yield_liters_day, 2) : "—"}
+            <span>
+              {isFailed
+                ? "Freshwater Yield"
+                : isNon24hComplete && simulation
+                  ? `Normalized Yield Rate (${(simulation.horizon_duration_s / 3600).toFixed(1)}h run)`
+                  : "Daily Freshwater Yield"}
             </span>
-            <span className="text-xs text-slate-400">L/day</span>
-            <span className="ml-auto font-mono-num text-xs font-medium text-cyan-300">
-              {kpis ? `${formatFixed(kpis.specific_yield_l_m2_day, 2)} L/(m²·d)` : "—"}
-            </span>
+            <Droplets
+              className={`h-3.5 w-3.5 ${isFailed ? "text-rose-400" : "text-cyan-400"}`}
+              aria-hidden="true"
+            />
           </div>
+          {!kpis ? (
+            <div className="mt-0.5 font-mono-num text-lg font-bold text-slate-50">—</div>
+          ) : isFailed || kpis.yield_liters_day === null ? (
+            <div className="mt-0.5 flex flex-wrap items-baseline justify-between gap-1.5">
+              <span className="font-mono-num text-base font-bold text-rose-300">INCOMPLETE</span>
+              <span className="font-mono-num text-[11px] text-rose-200/90">
+                Partial (00:00–{validHHMM}): {formatFixed(kpis.yield_liters, 2)} L
+              </span>
+            </div>
+          ) : (
+            <div className="mt-0.5 flex items-baseline gap-2">
+              <span className="font-mono-num text-lg font-bold text-slate-50">
+                {formatFixed(kpis.yield_liters_day, 2)}
+              </span>
+              <span className="text-xs text-slate-400">L/day</span>
+              <span className="ml-auto font-mono-num text-xs font-medium text-cyan-300">
+                {isNon24hComplete
+                  ? `Interval: ${formatFixed(kpis.yield_liters, 2)} L`
+                  : `${formatFixed(kpis.specific_yield_l_m2_day, 2)} L/(m²·d)`}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* KPI 2: GOR & Specific Thermal Energy */}
-        <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3 py-2">
+        <div
+          className={`rounded-lg border px-3 py-2 ${
+            isFailed
+              ? "border-rose-500/40 bg-rose-950/25"
+              : "border-slate-800/90 bg-slate-900/70"
+          }`}
+        >
           <div className="flex items-center justify-between text-[11px] text-slate-400">
             <span>Gain Output Ratio (GOR)</span>
             <Gauge className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
           </div>
-          <div className="mt-0.5 flex items-baseline gap-2">
-            <span className="font-mono-num text-lg font-bold text-slate-50">
-              {kpis ? formatFixed(kpis.gor, 2) : "—"}
-            </span>
-            <span className="ml-auto font-mono-num text-xs text-slate-300">
-              {!kpis
-                ? "—"
-                : kpis.specific_thermal_energy_kwh_m3 === null
-                  ? "— (Dormant)"
-                  : `${formatFixed(kpis.specific_thermal_energy_kwh_m3, 1)} kWhₜₕ/m³`}
-            </span>
-          </div>
+          {!kpis ? (
+            <div className="mt-0.5 font-mono-num text-lg font-bold text-slate-50">—</div>
+          ) : isFailed || kpis.is_partial ? (
+            <div className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className="font-mono-num text-base font-bold text-rose-200">
+                {formatFixed(kpis.gor, 2)}{" "}
+                <span className="text-xs font-medium text-rose-300">(Partial)</span>
+              </span>
+              <span className="font-mono-num text-xs text-rose-200/85">
+                Halted at {failHHMM}
+              </span>
+            </div>
+          ) : (
+            <div className="mt-0.5 flex items-baseline gap-2">
+              <span className="font-mono-num text-lg font-bold text-slate-50">
+                {formatFixed(kpis.gor, 2)}
+              </span>
+              <span className="ml-auto font-mono-num text-xs text-slate-300">
+                {kpis.specific_thermal_energy_kwh_m3 === null ? (
+                  "— (Dormant)"
+                ) : (
+                  <>
+                    {formatFixed(kpis.specific_thermal_energy_kwh_m3, 1)} kWh<sub>th</sub>/m³
+                  </>
+                )}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* KPI 3: Peak Stage-1 Temp */}
-        <div className="rounded-lg border border-slate-800/90 bg-slate-900/70 px-3 py-2">
-          <div className="flex items-center justify-between text-[11px] text-slate-400">
+        <div
+          className={`rounded-lg border px-3 py-2 ${
+            isFailed
+              ? "border-rose-500/40 bg-rose-950/25"
+              : "border-slate-800/90 bg-slate-900/70"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-400">
             <span>Peak Stage-1 Brine Temp</span>
-            <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+            <div className="flex items-center gap-1.5">
+              {isFailed && (
+                <span className="rounded border border-rose-500/60 bg-rose-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                  Domain Breach
+                </span>
+              )}
+              <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+            </div>
           </div>
           <div className="mt-0.5 flex items-baseline gap-2">
             <span className="font-mono-num text-lg font-bold text-slate-50">
               {kpis ? `${formatFixed(kpis.t_1_peak_c, 2)} °C` : "—"}
             </span>
             <span className="ml-auto font-mono-num text-xs text-slate-400">
-              {kpis ? `${formatFixed(kpis.t_k_1_peak, 2)} K · Sₘₐₓ ${formatFixed(kpis.s_max_g_kg, 1)} g/kg` : "—"}
+              {kpis ? (
+                <>
+                  {formatFixed(kpis.t_k_1_peak, 2)} K · S<sub>max</sub>{" "}
+                  {formatFixed(kpis.s_max_g_kg, 1)} g/kg
+                </>
+              ) : (
+                "—"
+              )}
             </span>
           </div>
         </div>
 
-        {/* KPI 4: Run-Wide Scaling Status Badge (Astra Watchout 2) */}
+        {/* KPI 4: Run-Wide Scaling Status Badge */}
         <div
           className={`rounded-lg border px-3 py-2 ${
-            kpis ? scalingBadgeClasses(kpis.scaling_status) : "border-slate-800 bg-slate-900/70 text-slate-300"
+            kpis
+              ? scalingBadgeClasses(kpis.scaling_status)
+              : "border-slate-800 bg-slate-900/70 text-slate-300"
           }`}
         >
           <div className="flex items-center justify-between gap-1.5 text-[11px]">
@@ -338,26 +420,26 @@ export function TopHeader({
                   Alkaline &gt;80°C Advisory
                 </span>
               )}
-              {kpis?.borderline_refined && (
+              {kpis?.near_scaling_threshold && (
                 <span
                   className="inline-flex items-center gap-0.5 rounded border border-cyan-400/50 bg-cyan-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200"
-                  title="Adaptive solver triggered 0.25 s borderline margin refinement within ±0.15 K of 0.0 K or 3.0 K"
+                  title="Run-wide minimum scaling margin lies within ±0.15 K of the 0.0 K critical or 3.0 K warning threshold"
                 >
                   <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-                  0.25s Borderline Refined
+                  Near scaling threshold
                 </span>
               )}
             </div>
           </div>
           <div className="mt-1 font-mono-num text-xs font-semibold">
             {kpis
-              ? `Run-Wide Min Margin: ${formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K (Limiting: Stage ${kpis.limiting_stage_index})`
+              ? `${kpis.is_partial ? "Pre-Failure Partial Min Margin" : "Run-Wide Min Margin"}: ${formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K (Limiting: Stage ${kpis.limiting_stage_index})`
               : "Run-Wide Min Margin: —"}
           </div>
         </div>
       </div>
 
-      {/* Solver Status Banners & HTTP 422 Domain-Bound Alert (keeps last valid telemetry underneath) */}
+      {/* Solver Status Banners & HTTP 422 Domain-Bound Alert */}
       {apiError && (
         <div
           role="alert"
@@ -382,22 +464,25 @@ export function TopHeader({
         >
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
           <span>
-            <strong>DORMANT_OR_BPE_CHOKED (Status 1):</strong> Zero distillate produced over 24 h —
-            available temperature drop does not exceed cumulative Boiling Point Elevation (∑BPE) across{" "}
-            {simulation?.config.n_stages} stages or solar input is below threshold.
+            <strong>DORMANT_OR_BPE_CHOKED (Status 1):</strong> Zero distillate produced over the
+            modeled horizon — available temperature drop does not exceed cumulative Boiling Point
+            Elevation (∑BPE) across {simulation?.config.n_stages} stages or solar input is below
+            threshold.
           </span>
         </div>
       )}
 
-      {kpis && kpis.solver_status_code === -1 && (
+      {isFailed && (
         <div
           role="alert"
           className="mt-2 flex items-center gap-2 rounded-lg border border-rose-500/70 bg-rose-950/80 px-3 py-1.5 text-xs text-rose-100"
         >
           <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
           <span>
-            <strong>INFEASIBLE_OR_NONCONVERGED (Status -1):</strong> Solver exited Sharqawy/cascade
-            physical bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg) during the diurnal trajectory.
+            <strong>INFEASIBLE_OR_NONCONVERGED (Status −1):</strong> First failed sample at{" "}
+            <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time — daily
+            figures &amp; 24-hr balances suppressed. Solver exited Sharqawy/cascade physical bounds
+            (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg).
           </span>
         </div>
       )}

@@ -66,7 +66,7 @@ export function TelemetryDeck({
   return (
     <section
       aria-label="Simulation telemetry deck"
-      className="flex flex-col min-w-0 bg-[#080d1a] overflow-hidden"
+      className="flex flex-col min-h-0 min-w-0 bg-[#080d1a] overflow-hidden"
     >
       {/* Single-row Accessible Tablist */}
       <div

@@ -75,8 +75,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "serve":
-        # Mandatory workers=1 so the process-wide _SWEEP_SEMAPHORE caps total
-        # active native threads to PHYSICAL_CORES_DEFAULT = 2 on Kaby Lake.
+        # Mandatory workers=1 so process-wide _SIMULATE_SEMAPHORE (single-flight
+        # /api/simulate with disconnect coalescing) and _SWEEP_SEMAPHORE (1 active
+        # 2-worker native sweep) cap compute concurrency on Kaby Lake.
         uvicorn.run(
             "tribikos.api.app:app",
             host=args.host,

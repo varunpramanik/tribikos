@@ -11,7 +11,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "test:math": "node --experimental-strip-types scripts/verifyExplainerMath.ts"
+    "test:math": "node --experimental-strip-types src/utils/explainerMath.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

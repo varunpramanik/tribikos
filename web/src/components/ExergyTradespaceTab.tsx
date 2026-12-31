@@ -4,6 +4,7 @@ import type { PlotClickEvent, PlotData, PlotLayout } from "plotly.js-dist-min";
 import type { EngineName, SimulateResponse, SweepResponse } from "../types/api";
 import {
   formatFixed,
+  formatHoursHHMM,
   formatKilojoules,
   formatMegajoules,
   formatMs,
@@ -38,6 +39,15 @@ export function ExergyTradespaceTab({
 }: ExergyTradespaceTabProps) {
   const [metric, setMetric] = useState<SweepMetric>("specific_yield_l_m2_day");
   const { energy_exergy: ee, config } = simulation;
+
+  const isFailed = !simulation.run_completed || !ee.energy_balance_closed;
+  const failHHMM = formatHoursHHMM(
+    simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
+  );
+  const validHHMM = formatHoursHHMM(simulation.completed_duration_s / 3600);
+  const horizonLabel = simulation.is_standard_24h
+    ? "24-Hr"
+    : `${(simulation.horizon_duration_s / 3600).toFixed(1)}-Hr`;
 
   // --- Closed First-Law Energy Split (MJ) ---
   const firstLawValuesMJ = useMemo(
@@ -100,7 +110,7 @@ export function ExergyTradespaceTab({
     };
   }, [firstLawValuesMJ]);
 
-  // --- 2D Trade-Space Contour Heatmap ---
+  // --- 2D Trade-Space Heatmap (Strictly Masked & Uninterpolated Across status === -1) ---
   const metricLabel =
     metric === "specific_yield_l_m2_day"
       ? "Specific Yield (L/(m²·day))"
@@ -110,6 +120,9 @@ export function ExergyTradespaceTab({
 
   const infeasibleCellCount = useMemo(() => {
     if (!sweep) return 0;
+    if (typeof sweep.infeasible_cell_count === "number") {
+      return sweep.infeasible_cell_count;
+    }
     let count = 0;
     for (const row of sweep.cell_status_code) {
       for (const code of row) {
@@ -119,27 +132,61 @@ export function ExergyTradespaceTab({
     return count;
   }, [sweep]);
 
+  // Detect whether the active (N, C) point falls on a status === -1 cell in a fresh sweep
+  const activeOperatingPointFailedInSweep = useMemo(() => {
+    if (!sweep || sweepStale) return false;
+    const rowIdx = sweep.stages.findIndex((n) => n === config.n_stages);
+    const colIdx = sweep.concentrations.findIndex(
+      (c) => Math.abs(c - config.concentration_ratio) < 1e-6,
+    );
+    if (rowIdx < 0 || colIdx < 0) return false;
+    return sweep.cell_status_code[rowIdx]?.[colIdx] === -1;
+  }, [sweep, sweepStale, config.n_stages, config.concentration_ratio]);
+
   const heatmapData = useMemo<PlotData[]>(() => {
     if (!sweep) return [];
-    const zPlane =
+
+    const rawMetric =
       metric === "specific_yield_l_m2_day"
         ? sweep.specific_yield_l_m2_day
         : metric === "yield_liters_day"
           ? sweep.yield_liters_day
           : sweep.gor;
 
-    return [
+    // Defensively mask status === -1 to null across metric AND scaling contour grids
+    const maskedMetric: Array<Array<number | null>> = sweep.cell_status_code.map(
+      (statusRow, i) =>
+        statusRow.map((code, j) => {
+          if (code === -1) return null;
+          const val = rawMetric[i]?.[j];
+          return val !== null && val !== undefined && Number.isFinite(val) ? val : null;
+        }),
+    );
+
+    const maskedScaling: Array<Array<number | null>> = sweep.cell_status_code.map(
+      (statusRow, i) =>
+        statusRow.map((code, j) => {
+          if (code === -1) return null;
+          const val = sweep.min_scaling_margin_k[i]?.[j];
+          return val !== null && val !== undefined && Number.isFinite(val) ? val : null;
+        }),
+    );
+
+    const unavailableOverlay: Array<Array<number | null>> = sweep.cell_status_code.map(
+      (statusRow) => statusRow.map((code) => (code === -1 ? 1 : null)),
+    );
+
+    const traces: PlotData[] = [
+      // Discrete cell-accurate heatmap (zsmooth: false, zero interpolation across failed cells)
       {
-        type: "contour",
+        type: "heatmap",
         x: sweep.concentrations,
         y: sweep.stages,
-        z: zPlane,
+        z: maskedMetric,
+        zsmooth: false,
+        connectgaps: false,
+        hoverongaps: false,
         colorscale: "Viridis",
-        contours: {
-          coloring: "heatmap",
-          showlabels: true,
-          labelfont: { size: 9, color: "#f8fafc" },
-        },
         colorbar: {
           title: { text: metricLabel, side: "right", font: { size: 10 } },
           thickness: 12,
@@ -149,13 +196,35 @@ export function ExergyTradespaceTab({
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
           `${metricLabel}: %{z:.2f}<extra></extra>`,
       },
-      // 3.0 K Warning contour line
+      // Dedicated Unavailable (status === -1) heatmap overlay with explicit reason tooltip
+      {
+        type: "heatmap",
+        name: "Unavailable (Status −1)",
+        x: sweep.concentrations,
+        y: sweep.stages,
+        z: unavailableOverlay,
+        zsmooth: false,
+        zmin: 0,
+        zmax: 1,
+        showscale: false,
+        hoverongaps: false,
+        colorscale: [
+          [0, "rgba(136, 19, 55, 0.52)"],
+          [1, "rgba(136, 19, 55, 0.52)"],
+        ],
+        hovertemplate:
+          "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
+          "<b>UNAVAILABLE — Failed Solve (Status −1)</b><br>" +
+          "Exited Sharqawy/cascade bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg)<extra></extra>",
+      },
+      // 3.0 K Warning contour line (masked so it never bridges failed cells)
       {
         type: "contour",
         name: "3.0 K Warning",
         x: sweep.concentrations,
         y: sweep.stages,
-        z: sweep.min_scaling_margin_k,
+        z: maskedScaling,
+        connectgaps: false,
         showscale: false,
         contours: {
           coloring: "none",
@@ -168,13 +237,14 @@ export function ExergyTradespaceTab({
         line: { color: "#f59e0b", width: 2, dash: "dash" },
         hoverinfo: "skip",
       },
-      // 0.0 K Critical Gypsum Scaling contour line
+      // 0.0 K Critical Gypsum Scaling contour line (masked so it never bridges failed cells)
       {
         type: "contour",
         name: "0.0 K Critical Gypsum",
         x: sweep.concentrations,
         y: sweep.stages,
-        z: sweep.min_scaling_margin_k,
+        z: maskedScaling,
+        connectgaps: false,
         showscale: false,
         contours: {
           coloring: "none",
@@ -198,13 +268,32 @@ export function ExergyTradespaceTab({
           symbol: "cross-thin",
           size: 15,
           color: "#ffffff",
-          line: { color: "#22d3ee", width: 2.5 },
+          line: {
+            color:
+              activeOperatingPointFailedInSweep || !simulation.run_completed
+                ? "#fb7185"
+                : "#22d3ee",
+            width: 2.5,
+          },
         },
-        hovertemplate:
-          `Active: C = ${config.concentration_ratio.toFixed(1)}×, N = ${config.n_stages}<extra></extra>`,
+        hovertemplate: `Active: C = ${config.concentration_ratio.toFixed(1)}×, N = ${config.n_stages}${
+          activeOperatingPointFailedInSweep || !simulation.run_completed
+            ? " (FAILED / Status −1)"
+            : ""
+        }<extra></extra>`,
       },
     ];
-  }, [sweep, metric, metricLabel, config.concentration_ratio, config.n_stages]);
+
+    return traces;
+  }, [
+    sweep,
+    metric,
+    metricLabel,
+    config.concentration_ratio,
+    config.n_stages,
+    activeOperatingPointFailedInSweep,
+    simulation.run_completed,
+  ]);
 
   const heatmapLayout = useMemo<PlotLayout>(
     () => ({
@@ -237,90 +326,175 @@ export function ExergyTradespaceTab({
 
   return (
     <div className="space-y-3">
-      {/* Section 1: Closed First-Law Energy Split */}
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
-        <h3 className="text-xs font-semibold text-slate-200 mb-1">
-          Closed 24-Hr First-Law Energy Balance (MJ)
-        </h3>
-        <PlotlyChart
-          data={firstLawData}
-          layout={firstLawLayout}
-          height={185}
-          ariaLabel="Closed First-Law 24-hour energy split across optical loss, receiver loss, hull rejection, streams, and boiler storage"
-        />
-      </div>
-
-      {/* Section 2: Scoped Second-Law Reference Diagnostics */}
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 p-3 space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold text-slate-200">
-            Scoped Second-Law Reference Diagnostics (Dead State T₀ = T_sea)
-          </h3>
-          <span className="font-mono-num text-[10px] text-slate-400">
-            w_min,sep = {formatFixed(ee.w_min_sep_j_kg / 1000, 2)} kJ/kg
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-          <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
-            <div className="text-[10px] text-slate-400">Thermal Exergy In Ξ_in</div>
-            <div className="mt-0.5 font-mono-num text-sm font-semibold text-amber-200">
-              {formatMegajoules(ee.exergy_thermal_in_j, 3)}
-            </div>
-            <div className="font-mono-num text-[10px] text-slate-500">
-              {formatKilojoules(ee.exergy_thermal_in_j, 1)}
+      {/* Sections 1 & 2: Closed First-Law Energy & Second-Law Diagnostics (suppressed on failed runs) */}
+      {isFailed ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/60 bg-rose-950/35 p-3.5 space-y-2.5"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300 mt-0.5" aria-hidden="true" />
+            <div>
+              <h3 className="text-xs font-semibold text-rose-100">
+                Closed 24-Hr Energy &amp; Exergy Balance Suppressed (Failed Run — Status −1 at{" "}
+                {failHHMM})
+              </h3>
+              <p className="mt-1 text-[11px] text-rose-200/90 leading-snug">
+                The solver exited valid Sharqawy/cascade thermodynamic bounds before completing the
+                modeled horizon. Full-day energy closures and Second-Law balances are withheld so
+                partial pre-failure integrals are never mistaken for a closed 24-hour budget.
+              </p>
             </div>
           </div>
 
-          <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
-            <div className="text-[10px] text-slate-400">Receiver Exergy Loss Ξ_loss,1</div>
-            <div className="mt-0.5 font-mono-num text-sm font-semibold text-orange-300">
-              {formatMegajoules(ee.exergy_loss_1_j, 3)}
+          <div className="border-t border-rose-500/30 pt-2">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-300 mb-1.5">
+              Partial Pre-Failure Accumulations (00:00–{validHHMM} only — NOT a closed 24-hr balance)
             </div>
-            <div className="font-mono-num text-[10px] text-slate-500">
-              {formatKilojoules(ee.exergy_loss_1_j, 1)}
-            </div>
-          </div>
-
-          <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
-            <div className="text-[10px] text-slate-400">Rev. Separation Bench W_rev</div>
-            <div className="mt-0.5 font-mono-num text-sm font-semibold text-emerald-300">
-              {formatKilojoules(ee.w_rev_bench_j, 2)}
-            </div>
-            <div className="font-mono-num text-[10px] text-slate-500">
-              {formatMegajoules(ee.w_rev_bench_j, 4)}
-            </div>
-          </div>
-
-          <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
-            <div className="text-[10px] text-slate-400">Signed Unallocated Ξ_unalloc</div>
-            <div
-              className={`mt-0.5 font-mono-num text-sm font-semibold ${
-                ee.exergy_unalloc_j < 0 ? "text-violet-300" : "text-sky-200"
-              }`}
-            >
-              {formatSigned(ee.exergy_unalloc_j / 1e6, 3)} MJ
-            </div>
-            <div className="font-mono-num text-[10px] text-slate-500">
-              {formatSigned(ee.exergy_unalloc_j / 1e3, 1)} kJ
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono-num text-[11px]">
+              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
+                <div className="text-[10px] text-slate-400">Q_solar (partial)</div>
+                <div className="font-semibold text-slate-200">
+                  {formatMegajoules(ee.q_solar_total_j, 2)}
+                </div>
+              </div>
+              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
+                <div className="text-[10px] text-slate-400">Q_loss,1 (partial)</div>
+                <div className="font-semibold text-slate-200">
+                  {formatMegajoules(ee.q_loss_1_total_j, 2)}
+                </div>
+              </div>
+              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
+                <div className="text-[10px] text-slate-400">Q_hull (partial)</div>
+                <div className="font-semibold text-slate-200">
+                  {formatMegajoules(ee.q_hull_total_j, 2)}
+                </div>
+              </div>
+              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
+                <div className="text-[10px] text-slate-400">ΔH₁ (partial)</div>
+                <div className="font-semibold text-slate-200">
+                  {formatMegajoules(ee.delta_h_1_j, 2)}
+                </div>
+              </div>
+              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
+                <div className="text-[10px] text-slate-400">Ξ_in (partial)</div>
+                <div className="font-semibold text-slate-200">
+                  {formatMegajoules(ee.exergy_thermal_in_j, 3)}
+                </div>
+              </div>
             </div>
           </div>
         </div>
+      ) : (
+        <>
+          {/* Section 1: Closed First-Law Energy Split */}
+          <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+            <h3 className="text-xs font-semibold text-slate-200 mb-1">
+              Closed {horizonLabel} First-Law Energy Balance (MJ)
+            </h3>
+            <PlotlyChart
+              data={firstLawData}
+              layout={firstLawLayout}
+              height={185}
+              ariaLabel="Closed First-Law energy split across optical loss, receiver loss, hull rejection, streams, and boiler storage"
+            />
+          </div>
 
-        <p className="flex items-start gap-1.5 text-[11px] text-slate-400 leading-snug">
-          <Info className="h-3.5 w-3.5 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
-          <span>
-            Per <span className="font-mono-num text-slate-300">PHYSICS_SPEC.md §4.4</span>,{" "}
-            <strong className="text-slate-300">Ξ_unalloc = Ξ_in − Ξ_loss,1 − W_rev,bench</strong> is
-            reported strictly signed (never clamped) and bundles internal heat-transfer
-            irreversibility, warm brine/distillate exit streams, and stored Stage-1 thermal exergy{" "}
-            <span className="font-mono-num text-slate-300">ΔB₁</span> — it is not pure exergy
-            destruction alone.
-          </span>
-        </p>
-      </div>
+          {/* Section 2: Scoped Second-Law Reference Diagnostics */}
+          <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-200">
+                Scoped Second-Law Reference Diagnostics (Dead State T₀ = T_sea)
+              </h3>
+              <span className="font-mono-num text-[10px] text-slate-400">
+                w_min,sep = {formatFixed(ee.w_min_sep_j_kg / 1000, 2)} kJ/kg
+              </span>
+            </div>
 
-      {/* Section 3: Live 2D Trade-Space Contour Heatmap (N x C) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+              <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Thermal Exergy In Ξ_in</div>
+                <div className="mt-0.5 font-mono-num text-sm font-semibold text-amber-200">
+                  {formatMegajoules(ee.exergy_thermal_in_j, 3)}
+                </div>
+                <div className="font-mono-num text-[10px] text-slate-500">
+                  {formatKilojoules(ee.exergy_thermal_in_j, 1)}
+                </div>
+              </div>
+
+              <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Receiver Exergy Loss Ξ_loss,1</div>
+                {!ee.exergy_loss_1_available || ee.exergy_loss_1_j === null ? (
+                  <>
+                    <div className="mt-0.5 font-mono-num text-sm font-semibold text-slate-400">
+                      Unavailable
+                    </div>
+                    <div className="text-[10px] text-slate-500">Coarse output sampling</div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mt-0.5 font-mono-num text-sm font-semibold text-orange-300">
+                      {formatMegajoules(ee.exergy_loss_1_j, 3)}
+                    </div>
+                    <div className="font-mono-num text-[10px] text-slate-500">
+                      {formatKilojoules(ee.exergy_loss_1_j, 1)}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Rev. Separation Bench W_rev</div>
+                <div className="mt-0.5 font-mono-num text-sm font-semibold text-emerald-300">
+                  {formatKilojoules(ee.w_rev_bench_j, 2)}
+                </div>
+                <div className="font-mono-num text-[10px] text-slate-500">
+                  {formatMegajoules(ee.w_rev_bench_j, 4)}
+                </div>
+              </div>
+
+              <div className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Signed Unallocated Ξ_unalloc</div>
+                {!ee.exergy_loss_1_available || ee.exergy_unalloc_j === null ? (
+                  <>
+                    <div className="mt-0.5 font-mono-num text-sm font-semibold text-slate-400">
+                      Unavailable
+                    </div>
+                    <div className="text-[10px] text-slate-500">Coarse output sampling</div>
+                  </>
+                ) : (
+                  <>
+                    <div
+                      className={`mt-0.5 font-mono-num text-sm font-semibold ${
+                        ee.exergy_unalloc_j < 0 ? "text-violet-300" : "text-sky-200"
+                      }`}
+                    >
+                      {formatSigned(ee.exergy_unalloc_j / 1e6, 3)} MJ
+                    </div>
+                    <div className="font-mono-num text-[10px] text-slate-500">
+                      {formatSigned(ee.exergy_unalloc_j / 1e3, 1)} kJ
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <p className="flex items-start gap-1.5 text-[11px] text-slate-400 leading-snug">
+              <Info className="h-3.5 w-3.5 shrink-0 text-sky-400 mt-0.5" aria-hidden="true" />
+              <span>
+                Per <span className="font-mono-num text-slate-300">PHYSICS_SPEC.md §4.4</span>,{" "}
+                <strong className="text-slate-300">Ξ_unalloc = Ξ_in − Ξ_loss,1 − W_rev,bench</strong>{" "}
+                is reported strictly signed (never clamped) and bundles internal heat-transfer
+                irreversibility, warm brine/distillate exit streams, and stored Stage-1 thermal
+                exergy <span className="font-mono-num text-slate-300">ΔB₁</span> — it is not pure
+                exergy destruction alone.
+              </span>
+            </p>
+          </div>
+        </>
+      )}
+
+      {/* Section 3: Live 2D Trade-Space Heatmap (N x C) */}
       <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -332,6 +506,8 @@ export function ExergyTradespaceTab({
               <p className="font-mono-num text-[10px] text-slate-400 mt-0.5">
                 {sweep.grid_cells} cells solved in {formatMs(sweep.solve_time_ms)} ({sweep.engine},{" "}
                 {sweep.num_workers_used} worker{sweep.num_workers_used > 1 ? "s" : ""})
+                {!sweep.is_standard_24h &&
+                  ` · ${(sweep.horizon_duration_s / 3600).toFixed(1)}h horizon`}
               </p>
             )}
           </div>
@@ -347,10 +523,11 @@ export function ExergyTradespaceTab({
             {infeasibleCellCount > 0 && (
               <span
                 className="inline-flex items-center gap-1 rounded-full border border-rose-500/60 bg-rose-950/70 px-2 py-0.5 text-[10px] font-semibold text-rose-200"
-                title="One or more grid cells returned solver status -1 (INFEASIBLE_OR_NONCONVERGED)"
+                title="One or more grid cells returned solver status -1 (INFEASIBLE_OR_NONCONVERGED) and are masked uninterpolated"
               >
                 <ShieldAlert className="h-3 w-3 text-rose-300" aria-hidden="true" />
-                {infeasibleCellCount} infeasible cell{infeasibleCellCount > 1 ? "s" : ""}
+                {infeasibleCellCount} unavailable (Status −1) cell
+                {infeasibleCellCount > 1 ? "s" : ""}
               </span>
             )}
 
@@ -382,7 +559,25 @@ export function ExergyTradespaceTab({
           </div>
         </div>
 
-        {/* Accurate Python Engine Sweep Guidance (B6) */}
+        {/* Active Operating Point Failed Callout */}
+        {(activeOperatingPointFailedInSweep || !simulation.run_completed) && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-md border border-rose-500/60 bg-rose-950/55 px-2.5 py-1.5 text-[11px] text-rose-100"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-300" aria-hidden="true" />
+            <span>
+              Selected operating point{" "}
+              <strong className="font-mono-num">
+                (N = {config.n_stages}, C = {config.concentration_ratio.toFixed(1)}×)
+              </strong>{" "}
+              is a <strong>Failed / Infeasible Case (Status −1)</strong> — masked out of valid
+              yield &amp; contour surfaces.
+            </span>
+          </div>
+        )}
+
+        {/* Accurate Python Engine Sweep Guidance */}
         {engine === "python" && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-100">
             <span>
@@ -449,6 +644,10 @@ export function ExergyTradespaceTab({
               Active Operating Point
             </span>
             <span className="inline-flex items-center gap-1">
+              <span className="inline-block h-2.5 w-3 rounded-[2px] border border-rose-500/60 bg-rose-900/65" />
+              Unavailable (Status −1)
+            </span>
+            <span className="inline-flex items-center gap-1">
               <span className="inline-block h-0.5 w-4 bg-rose-500" />
               0.0 K Critical Gypsum
             </span>
@@ -473,7 +672,7 @@ export function ExergyTradespaceTab({
             data={heatmapData}
             layout={heatmapLayout}
             height={285}
-            ariaLabel="2D contour heatmap of daily freshwater yield across stage count N and concentration ratio C with gypsum scaling boundary curves"
+            ariaLabel="2D discrete heatmap of daily freshwater yield across stage count N and concentration ratio C with uninterpolated unavailable cells and gypsum scaling contour curves"
             onClick={handlePlotClick}
           />
         ) : (

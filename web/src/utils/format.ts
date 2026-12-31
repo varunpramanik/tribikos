@@ -39,7 +39,7 @@ export function formatHoursHHMM(hours: number | null | undefined): string {
   if (hours === null || hours === undefined || !Number.isFinite(hours)) {
     return "--:--";
   }
-  const totalMinutes = Math.round(Math.max(0, Math.min(24 * 60, hours * 60)));
+  const totalMinutes = Math.max(0, Math.round(hours * 60));
   const hh = Math.floor(totalMinutes / 60);
   const mm = totalMinutes % 60;
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;

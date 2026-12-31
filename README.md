@@ -35,7 +35,7 @@ That kind of non-obvious coupling is the main reason to build the simulator: **d
 <details>
 <summary>Reproduce this comparison, launch the workbench, or run the V&amp;V suite locally</summary>
 
-With [`uv`](https://docs.astral.sh/uv/) installed, run this from the repository root (try changing `(5, 44)` to `(5, 20, 30, 44)` to inspect where the crossover happens):
+With [`uv`](https://docs.astral.sh/uv/) (which manages Python and `mojo` 1.3+) and `Node.js` / `npm` (`20+`) installed, run this from a clean repository checkout to reproduce the pitch comparison (try changing `(5, 44)` to `(5, 20, 30, 44)` to inspect where the crossover happens):
 
 ```bash
 uv run --frozen python - <<'PY'
@@ -56,18 +56,20 @@ for pitch in (5, 44):
 PY
 ```
 
-To run the full thermodynamic conservation and Python-to-Mojo parity test suite:
+To install dependencies, compile the native Mojo AVX2 kernel, build the frontend bundle, and launch the local workbench at `http://127.0.0.1:8000`:
+
+```bash
+uv sync --frozen
+make build-mojo
+npm --prefix web ci
+make build-web
+uv run --frozen tribikos serve
+```
+
+After running `make build-mojo`, execute the full thermodynamic conservation, compiled Mojo parity, and FastAPI test suite:
 
 ```bash
 uv run --frozen pytest
-```
-
-To compile the native Mojo AVX2 kernel, build the frontend bundle, and launch the local workbench at `http://127.0.0.1:8000`:
-
-```bash
-make build-mojo
-make build-web
-uv run --frozen tribikos serve
 ```
 
 </details>

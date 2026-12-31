@@ -7,6 +7,11 @@ export type SolverStatusLabel =
   | "OK"
   | "DORMANT_OR_BPE_CHOKED";
 
+export type CenterRayAlignmentRegime =
+  | "ALWAYS_INSIDE_CONE"
+  | "SOMETIMES_INSIDE_CONE"
+  | "OUTSIDE_CONE_THROUGHOUT";
+
 export type OpticalTrackingMode = 0 | 1;
 
 export const RHO_DISTILLATE_REF_KG_M3 = 998.2336;
@@ -15,6 +20,8 @@ export const U_WALL_FILMWISE_W_M2_K = 2200.0;
 export const U_WALL_DROPWISE_W_M2_K = 5200.0;
 
 export interface ActiveROMSummary {
+  revision: number;
+  sha256_short: string;
   format_version: number;
   description: string;
   t_n_pitch_s: number;
@@ -95,6 +102,8 @@ export interface PresetsResponse {
 }
 
 export interface SimulationKPIs {
+  is_partial: boolean;
+  audit_passed: boolean | null;
   m_distillate_total_kg: number;
   gor: number;
   t_k_1_peak: number;
@@ -109,8 +118,10 @@ export interface SimulationKPIs {
   solver_status_code: number;
   solver_status_label: SolverStatusLabel;
   ffi_abi_version_echo: number;
-  yield_liters_day: number;
-  specific_yield_l_m2_day: number;
+  yield_liters: number;
+  specific_yield_l_m2: number;
+  yield_liters_day: number | null;
+  specific_yield_l_m2_day: number | null;
   specific_thermal_energy_kwh_m3: number | null;
   t_1_peak_c: number;
   s_max_g_kg: number;
@@ -119,7 +130,7 @@ export interface SimulationKPIs {
   sampled_min_scaling_margin_k: number;
   limiting_stage_index: number;
   alkaline_scale_advisory: boolean;
-  borderline_refined: boolean;
+  near_scaling_threshold: boolean;
 }
 
 export interface DiurnalTelemetry {
@@ -154,7 +165,8 @@ export interface StageWaterfallItem {
   stage_scaling_status: ScalingStatus;
   alkaline_scale_advisory: boolean;
   m_distillate_kg: number;
-  yield_liters_day: number;
+  yield_liters: number;
+  yield_liters_day: number | null;
   q_wall_in_peak_w: number;
   q_condense_out_peak_w: number;
   prescribed_area_m2: number;
@@ -165,6 +177,7 @@ export interface StageWaterfallItem {
 }
 
 export interface StageCascadeWaterfall {
+  is_partial: boolean;
   k_peak: number;
   t_peak_s: number;
   t_peak_hours: number;
@@ -178,6 +191,9 @@ export interface StageCascadeWaterfall {
 }
 
 export interface EnergyExergyBreakdown {
+  is_partial: boolean;
+  energy_balance_closed: boolean;
+  exergy_loss_1_available: boolean;
   e_ap_inc_j: number;
   e_loss_opt_j: number;
   q_solar_total_j: number;
@@ -186,10 +202,10 @@ export interface EnergyExergyBreakdown {
   delta_h_streams_net_j: number;
   delta_h_1_j: number;
   exergy_thermal_in_j: number;
-  exergy_loss_1_j: number;
+  exergy_loss_1_j: number | null;
   w_min_sep_j_kg: number;
   w_rev_bench_j: number;
-  exergy_unalloc_j: number;
+  exergy_unalloc_j: number | null;
 }
 
 export interface OpticsWaveTelemetry {
@@ -198,6 +214,18 @@ export interface OpticsWaveTelemetry {
   theta_accept_deg: number;
   theta_max_rad: number;
   theta_max_deg: number;
+  reference_time_s: number;
+  reference_time_hours: number;
+  reference_label: string;
+  reference_solar_zenith_rad: number;
+  reference_solar_zenith_deg: number;
+  pointing_bias_rad: number;
+  pointing_bias_deg: number;
+  pointing_error_min_rad: number;
+  pointing_error_min_deg: number;
+  pointing_error_max_rad: number;
+  pointing_error_max_deg: number;
+  center_ray_alignment_regime: CenterRayAlignmentRegime;
   wave_averaged_capture_noon: number;
   focal_spill_warning: boolean;
   active_rom_summary: ActiveROMSummary | null;
@@ -214,6 +242,14 @@ export interface SimulateResponse {
   engine: EngineName;
   solve_time_ms: number;
   rho_distillate_ref_kg_m3: number;
+  horizon_duration_s: number;
+  completed_duration_s: number;
+  is_standard_24h: boolean;
+  run_completed: boolean;
+  first_failed_step_index: number | null;
+  first_failed_time_s: number | null;
+  first_failed_time_hours: number | null;
+  last_valid_step_index: number | null;
   config: SimulationConfig;
   kpis: SimulationKPIs;
   diurnal: DiurnalTelemetry;
@@ -237,17 +273,22 @@ export interface SweepResponse {
   solve_time_ms: number;
   num_workers_used: number;
   grid_cells: number;
+  horizon_duration_s: number;
+  is_standard_24h: boolean;
+  infeasible_cell_count: number;
   stages: number[];
   concentrations: number[];
   aperture_area_m2: number;
   rho_distillate_ref_kg_m3: number;
-  m_distillate_kg: number[][];
-  gor: number[][];
-  t_k_1_peak: number[][];
-  min_scaling_margin_k: number[][];
+  m_distillate_kg: Array<Array<number | null>>;
+  gor: Array<Array<number | null>>;
+  t_k_1_peak: Array<Array<number | null>>;
+  min_scaling_margin_k: Array<Array<number | null>>;
   cell_status_code: number[][];
-  yield_liters_day: number[][];
-  specific_yield_l_m2_day: number[][];
-  t_1_peak_c: number[][];
+  yield_liters: Array<Array<number | null>>;
+  specific_yield_l_m2: Array<Array<number | null>>;
+  yield_liters_day: Array<Array<number | null>>;
+  specific_yield_l_m2_day: Array<Array<number | null>>;
+  t_1_peak_c: Array<Array<number | null>>;
   active_rom_summary: ActiveROMSummary | null;
 }

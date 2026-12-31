@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import threading
+import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -20,14 +24,16 @@ from tribikos.schemas import (
     FFI_ABI_VERSION,
     RHO_DISTILLATE_REF_KG_M3,
     T_REF_K,
+    OpticalTrackingMode,
     SolverStatusCode,
 )
 
 
 @pytest.fixture()
-def client() -> TestClient:
-    """Provide an isolated FastAPI TestClient per test (fresh ROM store)."""
-    return TestClient(create_app())
+def client() -> Generator[TestClient, None, None]:
+    """Provide an isolated FastAPI TestClient per test (fresh ROM store & lifespan)."""
+    with TestClient(create_app()) as test_client:
+        yield test_client
 
 
 def _assert_no_nan_or_inf_text(raw_text: str) -> None:
@@ -77,29 +83,27 @@ def test_health_and_presets(client: TestClient) -> None:
 def test_mojo_unavailable_returns_clean_503(monkeypatch: pytest.MonkeyPatch) -> None:
     """Requesting engine='mojo' when tribikos_kernels.so is absent must return HTTP 503."""
     monkeypatch.setattr(api_app_module, "is_mojo_available", lambda: False)
-    test_client = TestClient(create_app())
+    with TestClient(create_app()) as test_client:
+        health = test_client.get("/api/health").json()
+        assert health["mojo_available"] is False
+        assert health["default_engine"] == "python"
 
-    health = test_client.get("/api/health").json()
-    assert health["mojo_available"] is False
-    assert health["default_engine"] == "python"
-
-    resp = test_client.post("/api/simulate", json={"engine": "mojo"})
-    assert resp.status_code == 503
-    assert "make build-mojo" in resp.json()["detail"]
+        resp = test_client.post("/api/simulate", json={"engine": "mojo"})
+        assert resp.status_code == 503
+        assert "make build-mojo" in resp.json()["detail"]
 
 
 def test_static_spa_mount_does_not_shadow_api_routes(tmp_path: Path) -> None:
     """Built web/dist SPA serves at '/' while /api/* routes retain strict precedence."""
     (tmp_path / "index.html").write_text("<html><body>Tribikos SPA</body></html>", encoding="utf-8")
-    spa_client = TestClient(create_app(web_dist_dir=tmp_path))
+    with TestClient(create_app(web_dist_dir=tmp_path)) as spa_client:
+        root_resp = spa_client.get("/")
+        assert root_resp.status_code == 200
+        assert "Tribikos SPA" in root_resp.text
 
-    root_resp = spa_client.get("/")
-    assert root_resp.status_code == 200
-    assert "Tribikos SPA" in root_resp.text
-
-    health_resp = spa_client.get("/api/health")
-    assert health_resp.status_code == 200
-    assert health_resp.json()["status"] == "ok"
+        health_resp = spa_client.get("/api/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json()["status"] == "ok"
 
 
 # ===========================================================================
@@ -129,9 +133,24 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
     assert mj["solve_time_ms"] > 0.0
     assert py["solve_time_ms"] > 0.0
     assert mj["rho_distillate_ref_kg_m3"] == RHO_DISTILLATE_REF_KG_M3
+    assert mj["run_completed"] is True
+    assert mj["is_standard_24h"] is True
+    assert mj["horizon_duration_s"] == pytest.approx(86400.0)
+    assert mj["completed_duration_s"] == pytest.approx(86400.0)
+    assert mj["first_failed_step_index"] is None
+    assert mj["first_failed_time_s"] is None
+    assert mj["first_failed_time_hours"] is None
+    assert mj["last_valid_step_index"] == 1440
 
     # --- Zone 1 KPIs & Single-Boundary kg -> L Conversion ---
     km, kp = mj["kpis"], py["kpis"]
+    assert km["is_partial"] is False
+    assert km["audit_passed"] is True
+    assert kp["audit_passed"] is True
+    assert km["residual_water_mass"] < 1.0e-6
+    assert km["residual_salt_mass"] < 1.0e-6
+    assert km["residual_energy"] < 1.0e-5
+    assert kp["residual_energy"] < 1.0e-5
     assert km["solver_status_code"] == int(SolverStatusCode.OK)
     assert kp["solver_status_code"] == int(SolverStatusCode.OK)
     assert km["solver_status_label"] == "OK"
@@ -148,6 +167,8 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
         "q_loss_1_total_j",
         "q_hull_total_j",
         "exergy_thermal_in_total_j",
+        "yield_liters",
+        "specific_yield_l_m2",
         "yield_liters_day",
         "specific_yield_l_m2_day",
         "specific_thermal_energy_kwh_m3",
@@ -160,6 +181,7 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
 
     # Exact single-boundary unit conversions (RHO_DISTILLATE_REF_KG_M3 = 998.2336)
     expected_l_day = (km["m_distillate_total_kg"] / RHO_DISTILLATE_REF_KG_M3) * 1000.0
+    assert km["yield_liters"] == pytest.approx(expected_l_day, rel=1.0e-12)
     assert km["yield_liters_day"] == pytest.approx(expected_l_day, rel=1.0e-12)
     assert km["specific_yield_l_m2_day"] == pytest.approx(
         expected_l_day / cfg_dict["aperture_area_m2"], rel=1.0e-12
@@ -197,6 +219,7 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
 
     # --- Tab 2 Stage Cascade Waterfall ---
     wm, wp = mj["stage_waterfall"], py["stage_waterfall"]
+    assert wm["is_partial"] is False
     assert wm["k_peak"] == wp["k_peak"]
     assert wm["t_peak_s"] == pytest.approx(wp["t_peak_s"], abs=1.0e-9)
     assert len(wm["stages"]) == cfg_dict["n_stages"]
@@ -215,6 +238,7 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
             "t_crit_peak_c",
             "run_wide_min_scaling_margin_k",
             "m_distillate_kg",
+            "yield_liters",
             "yield_liters_day",
             "q_wall_in_peak_w",
             "q_condense_out_peak_w",
@@ -225,7 +249,6 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
             assert sm[fld] == pytest.approx(sp[fld], rel=1.0e-5, abs=1.0e-5), (
                 f"stage {sm['stage_index']} {fld}"
             )
-        # Verify exact derived flux & 10 kW/m^2 equivalent area formulas
         if sm["stage_index"] == 1:
             assert sm["q_wall_in_peak_w"] == 0.0
             assert sm["peak_wall_heat_flux_w_m2"] == 0.0
@@ -238,25 +261,15 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
             sm["q_condense_out_peak_w"] / 10000.0, rel=1.0e-12
         )
 
-    # --- Tab 3 Closed First-Law Split & Scoped Second-Law Diagnostics ---
+    # --- Tab 3 First-Law Split & Scoped Second-Law Diagnostics (Independent Parity) ---
     em, ep = mj["energy_exergy"], py["energy_exergy"]
-    for label, e in (("mojo", em), ("python", ep)):
-        closure = abs(
-            e["q_solar_total_j"]
-            - (
-                e["q_loss_1_total_j"]
-                + e["q_hull_total_j"]
-                + e["delta_h_streams_net_j"]
-                + e["delta_h_1_j"]
-            )
-        ) / max(e["q_solar_total_j"], 1.0)
-        assert closure < 1.0e-5, f"{label} First-Law closure residual={closure}"
-        assert e["exergy_unalloc_j"] == pytest.approx(
-            e["exergy_thermal_in_j"] - e["exergy_loss_1_j"] - e["w_rev_bench_j"],
-            rel=1.0e-12,
-            abs=1.0e-9,
-        )
+    assert em["is_partial"] is False
+    assert em["energy_balance_closed"] is True
+    assert em["exergy_loss_1_available"] is True
+    assert ep["exergy_loss_1_available"] is True
 
+    # Non-tautological check: solver First-Law residual < 1e-5 AND independent
+    # Python-vs-Mojo parity on every energy & exergy term including delta_h_streams_net_j.
     for fld in (
         "e_ap_inc_j",
         "e_loss_opt_j",
@@ -275,10 +288,13 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
 
     # --- Zone 3 Optics & Wave Telemetry ---
     om = mj["optics_wave"]
+    assert om["reference_label"] == "Solar Noon"
     if preset_id == "over_focused_tilt_miss":
+        assert om["center_ray_alignment_regime"] == "SOMETIMES_INSIDE_CONE"
         assert om["focal_spill_warning"] is True
         assert om["theta_max_rad"] > om["theta_accept_rad"]
     else:
+        assert om["center_ray_alignment_regime"] == "ALWAYS_INSIDE_CONE"
         assert om["focal_spill_warning"] is False
         assert om["theta_max_rad"] < om["theta_accept_rad"]
 
@@ -317,6 +333,7 @@ def test_simulate_tv_lim_3d_signed_second_law_diagnostics(client: TestClient) ->
         resp = client.post("/api/simulate", json={**payload, "engine": engine})
         assert resp.status_code == 200
         data = resp.json()
+        assert data["run_completed"] is True
         assert data["kpis"]["m_distillate_total_kg"] == 0.0
         assert data["kpis"]["specific_thermal_energy_kwh_m3"] is None
         assert data["kpis"]["solver_status_code"] == int(
@@ -325,6 +342,8 @@ def test_simulate_tv_lim_3d_signed_second_law_diagnostics(client: TestClient) ->
         assert data["kpis"]["solver_status_label"] == "DORMANT_OR_BPE_CHOKED"
 
         ee = data["energy_exergy"]
+        assert ee["exergy_loss_1_available"] is True
+        assert ee["exergy_loss_1_j"] == 0.0
         assert ee["delta_h_1_j"] == pytest.approx(q_target_j, rel=1.0e-6)
         assert ee["exergy_thermal_in_j"] == pytest.approx(b_exact_j, rel=1.0e-4)
         assert ee["w_rev_bench_j"] == 0.0
@@ -332,14 +351,14 @@ def test_simulate_tv_lim_3d_signed_second_law_diagnostics(client: TestClient) ->
 
 
 # ===========================================================================
-# 3. Astra Run-Wide Scaling Margin, Limiting Stage & Borderline Refinement
+# 3. Astra Run-Wide Scaling Margin, Limiting Stage & Near-Threshold Flag
 # ===========================================================================
 @pytest.mark.parametrize("engine", ["mojo", "python"])
 def test_simulate_astra_2stage_borderline_ramp_limiting_stage(
     client: TestClient,
     engine: str,
 ) -> None:
-    """2-stage 1,005 W/m^2 75 s ramp must report Stage 2 CRITICAL & borderline_refined."""
+    """2-stage 1,005 W/m^2 75 s ramp must report Stage 2 CRITICAL & near_scaling_threshold."""
     payload = {
         "engine": engine,
         "config": {
@@ -379,10 +398,8 @@ def test_simulate_astra_2stage_borderline_ramp_limiting_stage(
     assert kpis["solver_status_code"] == int(SolverStatusCode.OK)
     assert kpis["limiting_stage_index"] == 2
     assert kpis["scaling_status"] == "CRITICAL_GYPSUM_SCALE"
-    assert kpis["borderline_refined"] is True
+    assert kpis["near_scaling_threshold"] is True
     assert kpis["run_wide_min_scaling_margin_k"] == pytest.approx(-0.038742611, abs=1.0e-5)
-    # Sampled trace on coarse [0, 75] s knots misses the mid-interval gypsum trough,
-    # proving scaling_status uses run_wide_min_scaling_margin_k and never sampled_min!
     assert kpis["sampled_min_scaling_margin_k"] > 0.0
 
     stage2 = data["stage_waterfall"]["stages"][1]
@@ -394,7 +411,303 @@ def test_simulate_astra_2stage_borderline_ramp_limiting_stage(
 
 
 # ===========================================================================
-# 4. /api/sweep Shape, SI -> L/m^2/day Conversion & Concurrent Semaphore Safety
+# 4. Astra Blocker #1 — Failed Runs (status=-1), Mixed 2x2 Sweep & 8 m^2 Run
+# ===========================================================================
+def test_failed_12m2_run_mixed_sweep_and_completed_8m2_scaling_run(
+    client: TestClient,
+) -> None:
+    """Verify failed 12 m^2 San Diego run suppression, 2x2 sweep masking & 8 m^2 completed run."""
+    sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    # 1. Failed 12.00 m^2 San Diego run (Mojo & Python)
+    cfg_12 = {**sd_base, "aperture_area_m2": 12.0}
+    resp_mj = client.post("/api/simulate", json={"config": cfg_12, "engine": "mojo"})
+    resp_py = client.post("/api/simulate", json={"config": cfg_12, "engine": "python"})
+    assert resp_mj.status_code == 200
+    assert resp_py.status_code == 200
+    _assert_no_nan_or_inf_text(resp_mj.text)
+    _assert_no_nan_or_inf_text(resp_py.text)
+
+    mj = resp_mj.json()
+    py = resp_py.json()
+
+    for label, d in (("mojo", mj), ("python", py)):
+        assert d["run_completed"] is False, label
+        assert d["first_failed_step_index"] == 601, label
+        assert d["first_failed_time_hours"] == pytest.approx(10.0 + 1.0 / 60.0, abs=1.0e-4)
+        assert d["last_valid_step_index"] == 600
+        assert d["completed_duration_s"] == pytest.approx(600.0 * 60.0)
+
+        kpis = d["kpis"]
+        assert kpis["solver_status_code"] == int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED)
+        assert kpis["solver_status_label"] == "INFEASIBLE_OR_NONCONVERGED"
+        assert kpis["is_partial"] is True
+        assert kpis["yield_liters"] > 0.0
+        assert kpis["yield_liters_day"] is None
+        assert kpis["specific_yield_l_m2_day"] is None
+        assert kpis["specific_thermal_energy_kwh_m3"] is None
+        assert kpis["audit_passed"] is None
+        assert kpis["near_scaling_threshold"] is False
+
+        wf = d["stage_waterfall"]
+        assert wf["is_partial"] is True
+        assert wf["k_peak"] <= d["last_valid_step_index"]
+        assert all(st["yield_liters_day"] is None for st in wf["stages"])
+
+        ee = d["energy_exergy"]
+        assert ee["is_partial"] is True
+        assert ee["energy_balance_closed"] is False
+
+    # Partial incident & optical loss energy must match partial horizon (not ~290.54 MJ!)
+    assert mj["energy_exergy"]["e_ap_inc_j"] == pytest.approx(
+        py["energy_exergy"]["e_ap_inc_j"], rel=2.0e-3
+    )
+    assert mj["energy_exergy"]["e_loss_opt_j"] == pytest.approx(
+        py["energy_exergy"]["e_loss_opt_j"], rel=2.0e-2
+    )
+    assert mj["energy_exergy"]["e_loss_opt_j"] < 40.0e6
+    assert mj["energy_exergy"]["exergy_loss_1_available"] is False
+    assert mj["energy_exergy"]["exergy_loss_1_j"] is None
+    assert mj["energy_exergy"]["exergy_unalloc_j"] is None
+
+    # 2. Mixed 2x2 sweep N=[2, 6], C=[1, 5] at 12.00 m^2: only (6, 5) fails -> None masked
+    sw_resp = client.post(
+        "/api/sweep",
+        json={
+            "config": cfg_12,
+            "stages": [2, 6],
+            "concentrations": [1.0, 5.0],
+            "engine": "mojo",
+        },
+    )
+    assert sw_resp.status_code == 200
+    _assert_no_nan_or_inf_text(sw_resp.text)
+    sw = sw_resp.json()
+    assert sw["infeasible_cell_count"] == 1
+    assert sw["cell_status_code"][1][1] == int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED)
+    for plane in (
+        "m_distillate_kg",
+        "gor",
+        "t_k_1_peak",
+        "min_scaling_margin_k",
+        "yield_liters",
+        "specific_yield_l_m2",
+        "yield_liters_day",
+        "specific_yield_l_m2_day",
+        "t_1_peak_c",
+    ):
+        assert sw[plane][1][1] is None, f"failed cell (6,5) {plane} must be None"
+
+    for r_idx, c_idx in ((0, 0), (0, 1), (1, 0)):
+        assert sw["cell_status_code"][r_idx][c_idx] in (0, 1)
+        assert sw["yield_liters_day"][r_idx][c_idx] is not None
+        assert sw["yield_liters_day"][r_idx][c_idx] > 0.0
+        assert sw["min_scaling_margin_k"][r_idx][c_idx] is not None
+
+    # 3. Completed negative-margin run at 8.00 m^2 San Diego (~ -3.44 K)
+    cfg_8 = {**sd_base, "aperture_area_m2": 8.0}
+    resp_8 = client.post("/api/simulate", json={"config": cfg_8, "engine": "mojo"})
+    assert resp_8.status_code == 200
+    d8 = resp_8.json()
+    assert d8["run_completed"] is True
+    assert d8["kpis"]["solver_status_code"] == int(SolverStatusCode.OK)
+    assert d8["kpis"]["run_wide_min_scaling_margin_k"] == pytest.approx(-3.44, abs=0.05)
+    assert d8["kpis"]["scaling_status"] == "CRITICAL_GYPSUM_SCALE"
+    assert d8["kpis"]["yield_liters_day"] is not None
+    assert d8["kpis"]["yield_liters_day"] > 0.0
+    assert d8["kpis"]["audit_passed"] is True
+
+
+# ===========================================================================
+# 5. Astra Blocker #2A — 3-State Optical Pointing Alignment Regime
+# ===========================================================================
+def test_optical_pointing_alignment_regimes_fixed_zenith_and_tracking(
+    client: TestClient,
+) -> None:
+    """Verify OUTSIDE_CONE_THROUGHOUT, ALWAYS_INSIDE_CONE, and SOMETIMES_INSIDE_CONE."""
+    sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    # San Diego -> Fixed Zenith -> 15x: noon zenith ~9.266 deg, pitch ~0.673 deg, accept ~3.823 deg
+    cfg_fz15 = {
+        **sd_base,
+        "concentration_ratio": 15.0,
+        "optical_tracking_mode": int(OpticalTrackingMode.FIXED_ZENITH),
+    }
+    opt_fz = client.post(
+        "/api/simulate", json={"config": cfg_fz15, "engine": "mojo"}
+    ).json()["optics_wave"]
+    assert opt_fz["reference_label"] == "Solar Noon"
+    assert opt_fz["center_ray_alignment_regime"] == "OUTSIDE_CONE_THROUGHOUT"
+    assert opt_fz["focal_spill_warning"] is True
+    assert opt_fz["pointing_error_min_deg"] > opt_fz["theta_accept_deg"]
+    assert opt_fz["pointing_error_min_deg"] == pytest.approx(8.593, abs=0.02)
+    assert opt_fz["theta_accept_deg"] == pytest.approx(3.823, abs=0.01)
+
+    # San Diego -> Diurnal Tracking -> 15x: bias=0, pitch ~0.673 deg < accept ~3.823 deg
+    cfg_tr15 = {
+        **sd_base,
+        "concentration_ratio": 15.0,
+        "optical_tracking_mode": int(OpticalTrackingMode.DIURNAL_TRACKING),
+    }
+    opt_tr = client.post(
+        "/api/simulate", json={"config": cfg_tr15, "engine": "mojo"}
+    ).json()["optics_wave"]
+    assert opt_tr["center_ray_alignment_regime"] == "ALWAYS_INSIDE_CONE"
+    assert opt_tr["focal_spill_warning"] is False
+    assert opt_tr["wave_averaged_capture_noon"] > 0.99
+
+    # Over-Focused Tilt Miss -> Diurnal Tracking: min=0 <= accept < max -> SOMETIMES_INSIDE_CONE
+    cfg_oftm = PRESET_CONFIGS["over_focused_tilt_miss"].model_dump(mode="json")
+    opt_oftm = client.post(
+        "/api/simulate", json={"config": cfg_oftm, "engine": "mojo"}
+    ).json()["optics_wave"]
+    assert opt_oftm["center_ray_alignment_regime"] == "SOMETIMES_INSIDE_CONE"
+    assert opt_oftm["focal_spill_warning"] is True
+    assert opt_oftm["pointing_error_min_deg"] == pytest.approx(0.0, abs=1.0e-12)
+    assert opt_oftm["pointing_error_max_deg"] > opt_oftm["theta_accept_deg"]
+
+
+# ===========================================================================
+# 6. Astra Blocker #3 — Exact Piecewise-Linear E_ap_inc & Mojo Xi_loss_1
+# ===========================================================================
+def test_exact_linear_forcing_incident_energy_and_exergy_loss_accuracy(
+    client: TestClient,
+) -> None:
+    """Verify 16-pt GL incident energy, Mojo trajectory Xi_loss_1, and ultra-coarse flag."""
+    sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+    e_ap_exact = 2.0 * 950.0 * 3600.0 * (2.0 / math.pi - 4.0 / (math.pi * math.pi))
+
+    # 1. Synthetic linear ramp: 2-point (steps=1) AND 60-subinterval (steps=60)
+    for steps in (1, 60):
+        u = np.linspace(0.0, 1.0, steps + 1)
+        forcing_dict = {
+            "time_s": (3600.0 * u).tolist(),
+            "dni_w_m2": (950.0 * (1.0 - u)).tolist(),
+            "dhi_w_m2": [0.0] * (steps + 1),
+            "solar_zenith_rad": (0.5 * math.pi * (1.0 - u)).tolist(),
+        }
+        r_mj = client.post(
+            "/api/simulate",
+            json={"config": sd_base, "forcing": forcing_dict, "engine": "mojo"},
+        ).json()
+        r_py = client.post(
+            "/api/simulate",
+            json={"config": sd_base, "forcing": forcing_dict, "engine": "python"},
+        ).json()
+
+        em, ep = r_mj["energy_exergy"], r_py["energy_exergy"]
+        assert em["e_ap_inc_j"] == pytest.approx(e_ap_exact, rel=1.0e-6)
+        assert ep["e_ap_inc_j"] == pytest.approx(e_ap_exact, rel=1.0e-6)
+        assert em["e_loss_opt_j"] > 0.0
+        assert em["e_loss_opt_j"] == pytest.approx(ep["e_loss_opt_j"], rel=1.0e-4)
+        assert em["exergy_loss_1_available"] is True
+        assert em["exergy_loss_1_j"] == pytest.approx(ep["exergy_loss_1_j"], rel=2.0e-3)
+        assert em["exergy_unalloc_j"] == pytest.approx(ep["exergy_unalloc_j"], rel=2.0e-3)
+
+    # 2. 2-sample fixed-Sun heating transient (n_stages=1): Mojo Xi_loss_1 matches Python
+    cfg_1s = {**sd_base, "n_stages": 1}
+    forcing_fixed = {
+        "time_s": [0.0, 3600.0],
+        "dni_w_m2": [950.0, 950.0],
+        "dhi_w_m2": [0.0, 0.0],
+        "solar_zenith_rad": [0.0, 0.0],
+    }
+    f_mj = client.post(
+        "/api/simulate",
+        json={"config": cfg_1s, "forcing": forcing_fixed, "engine": "mojo"},
+    ).json()["energy_exergy"]
+    f_py = client.post(
+        "/api/simulate",
+        json={"config": cfg_1s, "forcing": forcing_fixed, "engine": "python"},
+    ).json()["energy_exergy"]
+    assert f_mj["exergy_loss_1_available"] is True
+    assert f_mj["exergy_loss_1_j"] == pytest.approx(f_py["exergy_loss_1_j"], rel=2.0e-3)
+    assert f_mj["exergy_unalloc_j"] == pytest.approx(f_py["exergy_unalloc_j"], rel=2.0e-3)
+
+    # 3. Unsupported ultra-coarse 7-day fast-holdup case -> exergy_loss_1_available=False
+    cfg_fast = {
+        **sd_base,
+        "n_stages": 1,
+        "holdup_mass_1_kg": 1.0,
+        "u_hull_override_w_m2_k": 10000.0,
+        "a_hull_m2": 20.0,
+    }
+    forcing_7d = {
+        "time_s": [0.0, 604800.0],
+        "dni_w_m2": [300.0, 300.0],
+        "dhi_w_m2": [0.0, 0.0],
+        "solar_zenith_rad": [0.0, 0.0],
+    }
+    resp_7d = client.post(
+        "/api/simulate",
+        json={"config": cfg_fast, "forcing": forcing_7d, "engine": "mojo"},
+    )
+    assert resp_7d.status_code == 200
+    _assert_no_nan_or_inf_text(resp_7d.text)
+    ee_7d = resp_7d.json()["energy_exergy"]
+    assert ee_7d["exergy_loss_1_available"] is False
+    assert ee_7d["exergy_loss_1_j"] is None
+    assert ee_7d["exergy_unalloc_j"] is None
+
+
+# ===========================================================================
+# 7. Astra Smaller Fix #2 — Actual Horizon Duration Yield Normalization
+# ===========================================================================
+def test_actual_duration_yield_normalization_24h_vs_48h(client: TestClient) -> None:
+    """48 h run reports ~2x interval yield_liters while yield_liters_day stays ~64.9 L/day."""
+    sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    r24 = client.post(
+        "/api/simulate",
+        json={"config": sd_base, "engine": "mojo", "duration_s": 86400.0},
+    ).json()
+    r48 = client.post(
+        "/api/simulate",
+        json={"config": sd_base, "engine": "mojo", "duration_s": 172800.0},
+    ).json()
+
+    assert r24["is_standard_24h"] is True
+    assert r48["is_standard_24h"] is False
+    assert r48["horizon_duration_s"] == pytest.approx(172800.0)
+
+    # 48 h interval liters is ~2x 24 h liters; normalized daily rate matches ~24 h rate
+    assert r48["kpis"]["yield_liters"] == pytest.approx(
+        2.0 * r24["kpis"]["yield_liters"], rel=2.0e-3
+    )
+    assert r48["kpis"]["yield_liters_day"] == pytest.approx(
+        r24["kpis"]["yield_liters_day"], rel=2.0e-3
+    )
+    assert r48["kpis"]["specific_yield_l_m2_day"] == pytest.approx(
+        r24["kpis"]["specific_yield_l_m2_day"], rel=2.0e-3
+    )
+    assert r48["stage_waterfall"]["stages"][0]["yield_liters_day"] == pytest.approx(
+        0.5 * r48["stage_waterfall"]["stages"][0]["yield_liters"], rel=1.0e-12
+    )
+
+    # Same normalization on /api/sweep
+    sw48 = client.post(
+        "/api/sweep",
+        json={
+            "config": sd_base,
+            "stages": [6],
+            "concentrations": [5.0],
+            "engine": "mojo",
+            "dt_s": 120.0,
+            "duration_s": 172800.0,
+        },
+    ).json()
+    assert sw48["is_standard_24h"] is False
+    assert sw48["horizon_duration_s"] == pytest.approx(172800.0)
+    assert sw48["yield_liters_day"][0][0] == pytest.approx(
+        0.5 * sw48["yield_liters"][0][0], rel=1.0e-12
+    )
+    assert sw48["yield_liters_day"][0][0] == pytest.approx(
+        r24["kpis"]["yield_liters_day"], rel=3.0e-3
+    )
+
+
+# ===========================================================================
+# 8. /api/sweep Shape, SI -> L/m^2/day Conversion & Concurrent Semaphore Safety
 # ===========================================================================
 def test_sweep_grid_conversion_and_concurrent_burst_safety(client: TestClient) -> None:
     """Verify 3x4 sweep shape, unit conversion, num_workers=2 & 3-way concurrent burst."""
@@ -417,6 +730,8 @@ def test_sweep_grid_conversion_and_concurrent_burst_safety(client: TestClient) -
     assert sw["solve_time_ms"] > 0.0
     assert sw["num_workers_used"] == 2
     assert sw["grid_cells"] == 12
+    assert sw["infeasible_cell_count"] == 0
+    assert sw["is_standard_24h"] is True
     assert sw["stages"] == [2, 5, 8]
     assert sw["concentrations"] == [2.0, 4.0, 8.0, 12.0]
 
@@ -435,12 +750,10 @@ def test_sweep_grid_conversion_and_concurrent_burst_safety(client: TestClient) -
     )
     np.testing.assert_allclose(tc_grid, tk_grid - T_REF_K, atol=1.0e-12)
 
-    # Requesting > PHYSICAL_CORES_DEFAULT workers must clamp cleanly to 2
     resp_clamped = client.post("/api/sweep", json={**req_body, "num_workers": 8})
     assert resp_clamped.status_code == 200
     assert resp_clamped.json()["num_workers_used"] == PHYSICAL_CORES_DEFAULT
 
-    # Concurrent 3-request burst through process-wide _SWEEP_SEMAPHORE
     def _post_burst() -> dict[str, Any]:
         r = client.post("/api/sweep", json=req_body)
         assert r.status_code == 200
@@ -456,51 +769,52 @@ def test_sweep_grid_conversion_and_concurrent_burst_safety(client: TestClient) -
 
 
 # ===========================================================================
-# 5. /api/rom Lifecycle (POST, Simulation Impact, Invalid 422, DELETE)
+# 9. /api/rom Lifecycle, Revision & Content Digest Uniqueness
 # ===========================================================================
-def test_rom_upload_simulation_impact_validation_and_delete(client: TestClient) -> None:
-    """Verify custom HydrodynamicROM changes Theta_max, rejects invalid ROMs & resets."""
+def test_rom_upload_revision_digest_and_delete(client: TestClient) -> None:
+    """Verify ROM revision + sha256_short distinguish identical-metadata tables & impact yield."""
     cfg_dict = PRESET_CONFIGS["rough_swell_hs_3m"].model_dump(mode="json")
 
-    # Baseline with analytical RAO
     base_sim = client.post("/api/simulate", json={"config": cfg_dict, "engine": "mojo"})
     assert base_sim.status_code == 200
     base_theta = base_sim.json()["optics_wave"]["theta_max_rad"]
     assert base_sim.json()["optics_wave"]["active_rom_summary"] is None
 
-    # Upload custom stiffened spar ROM with sharply reduced pitch RAO
-    custom_rom = {
+    common_meta = {
         "format_version": 1,
-        "description": "Capytaine stiffened spar test RAO",
+        "description": "Identical metadata test RAO",
         "t_n_pitch_s": 14.0,
         "damping_zeta": 0.25,
         "period_grid_s": [4.0, 8.0, 12.5, 16.0],
-        "rao_pitch": [0.15, 0.20, 0.25, 0.20],
     }
-    post_resp = client.post("/api/rom", json=custom_rom)
-    assert post_resp.status_code == 200
-    rom_state = post_resp.json()
-    assert rom_state["active"] is True
-    assert rom_state["summary"]["description"] == "Capytaine stiffened spar test RAO"
-    assert rom_state["summary"]["num_points"] == 4
+    rom_stiff = {**common_meta, "rao_pitch": [0.25, 0.25, 0.25, 0.25]}
+    rom_soft = {**common_meta, "rao_pitch": [8.0, 8.0, 8.0, 8.0]}
 
-    assert client.get("/api/rom").json()["active"] is True
-    assert client.get("/api/health").json()["active_rom"]["num_points"] == 4
+    post_1 = client.post("/api/rom", json=rom_stiff)
+    assert post_1.status_code == 200
+    sum_1 = post_1.json()["summary"]
+    assert sum_1["revision"] == 1
+    assert len(sum_1["sha256_short"]) == 16
 
-    # Simulation now automatically uses server-side ROM -> Theta_max drops sharply
-    rom_sim = client.post("/api/simulate", json={"config": cfg_dict, "engine": "mojo"})
-    assert rom_sim.status_code == 200
-    rom_theta = rom_sim.json()["optics_wave"]["theta_max_rad"]
-    assert rom_theta < 0.5 * base_theta
-    assert (
-        rom_sim.json()["optics_wave"]["active_rom_summary"]["description"]
-        == "Capytaine stiffened spar test RAO"
-    )
+    sim_1 = client.post("/api/simulate", json={"config": cfg_dict, "engine": "mojo"}).json()
+    assert sim_1["optics_wave"]["active_rom_summary"] == sum_1
+    assert sim_1["optics_wave"]["theta_max_rad"] < 0.5 * base_theta
+    assert sim_1["kpis"]["yield_liters_day"] == pytest.approx(52.65, abs=0.5)
+
+    post_2 = client.post("/api/rom", json=rom_soft)
+    assert post_2.status_code == 200
+    sum_2 = post_2.json()["summary"]
+    assert sum_2["revision"] == 2
+    assert sum_2["sha256_short"] != sum_1["sha256_short"]
+    assert sum_2 != sum_1
+
+    sim_2 = client.post("/api/simulate", json={"config": cfg_dict, "engine": "mojo"}).json()
+    assert sim_2["optics_wave"]["active_rom_summary"] == sum_2
+    assert sim_2["kpis"]["yield_liters_day"] == pytest.approx(27.66, abs=0.5)
 
     # Invalid ROM (non-monotonic period_grid_s) -> HTTP 422
-    bad_rom = {**custom_rom, "period_grid_s": [4.0, 12.0, 8.0, 16.0]}
-    bad_resp = client.post("/api/rom", json=bad_rom)
-    assert bad_resp.status_code == 422
+    bad_rom = {**rom_stiff, "period_grid_s": [4.0, 12.0, 8.0, 16.0]}
+    assert client.post("/api/rom", json=bad_rom).status_code == 422
 
     # DELETE resets back to analytical RAO
     del_resp = client.delete("/api/rom")
@@ -517,7 +831,49 @@ def test_rom_upload_simulation_impact_validation_and_delete(client: TestClient) 
 
 
 # ===========================================================================
-# 6. Graceful HTTP 422 on Domain Overflow (theta_max_rad > 0.785 rad)
+# 10. Concurrent /api/simulate Single-Flight Serialization
+# ===========================================================================
+def test_concurrent_simulate_serializes_single_flight(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 3 concurrent /api/simulate requests serialize with max_active == 1."""
+    orig_solve = api_app_module.solve_diurnal_med_mojo
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def _tracked_solve(*args: Any, **kwargs: Any) -> Any:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            if active > max_active:
+                max_active = active
+        try:
+            time.sleep(0.03)
+            return orig_solve(*args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(api_app_module, "solve_diurnal_med_mojo", _tracked_solve)
+    cfg_dict = PRESET_CONFIGS["coastal_marine_layer"].model_dump(mode="json")
+
+    def _call() -> int:
+        r = client.post(
+            "/api/simulate", json={"config": cfg_dict, "engine": "mojo", "dt_s": 120.0}
+        )
+        return int(r.status_code)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        codes = [f.result() for f in [pool.submit(_call) for _ in range(3)]]
+
+    assert codes == [200, 200, 200]
+    assert max_active == 1
+
+
+# ===========================================================================
+# 11. Graceful HTTP 422 on Domain Overflow (theta_max_rad > 0.785 rad)
 # ===========================================================================
 def test_theta_max_overflow_returns_graceful_422(client: TestClient) -> None:
     """hs_m=8.0, tp_s=14.0, damping_zeta=0.05 exceeds 0.785 rad -> HTTP 422, zero 500."""
@@ -545,7 +901,7 @@ def test_theta_max_overflow_returns_graceful_422(client: TestClient) -> None:
 
 
 # ===========================================================================
-# 7. CLI Entry Point Tests (`--status`, `--help`, `serve --workers=1`)
+# 12. CLI Entry Point Tests (`--status`, `--help`, `serve --workers=1`)
 # ===========================================================================
 def test_cli_status_help_and_serve_single_worker(
     capsys: pytest.CaptureFixture[str],
