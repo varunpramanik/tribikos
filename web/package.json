@@ -1,0 +1,31 @@
+{
+  "name": "tribikos-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Interactive 4-zone parametric engineering workbench for the Tribikos solar-concentrating MED desalination buoy",
+  "author": "Varun Pramanik",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b --noEmit",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "test:math": "node --experimental-strip-types src/utils/explainerMath.test.ts"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "plotly.js-dist-min": "^3.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.10",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.5.2",
+    "tailwindcss": "^4.1.10",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

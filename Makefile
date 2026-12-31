@@ -4,7 +4,7 @@
 # Always run heavy installs, builds, and test suites sequentially (never use -j).
 
 .NOTPARALLEL:
-.PHONY: help setup build-mojo test lint check dev
+.PHONY: help setup build-mojo build-web test lint check dev
 
 PHYSICAL_CORES := 2
 NODE_OPTIONS := --max-old-space-size=2048
@@ -20,6 +20,7 @@ MOJO_TARGET_CPU_FLAG := $(if $(MOJO_TARGET_CPU),--target-cpu $(MOJO_TARGET_CPU),
 
 MOJO_SRC := src/mojo/tribikos_kernels.mojo
 MOJO_SO := src/tribikos/tribikos_kernels.so
+WEB_DIR := web
 
 export TRIBIKOS_WORKERS := $(PHYSICAL_CORES)
 export NODE_OPTIONS
@@ -28,10 +29,11 @@ help:
 	@echo "Tribikos Makefile targets (serialized for 2-core / 7.6 GiB RAM Kaby Lake):"
 	@echo "  make setup       Sync Python + Mojo 1.3+ environment via uv"
 	@echo "  make build-mojo  Compile src/mojo/tribikos_kernels.mojo -> src/tribikos/tribikos_kernels.so"
+	@echo "  make build-web   Build web/ React+Vite workbench bundle with 2 GiB Node heap cap"
 	@echo "  make test        Run pytest verification suite"
 	@echo "  make lint        Run ruff lint and mypy static type checks"
 	@echo "  make check       Run lint followed sequentially by test"
-	@echo "  make dev         Start local workbench dev servers (wired in Milestone 3)"
+	@echo "  make dev         Start local FastAPI workbench server (single worker, max 2 native threads)"
 
 setup:
 	uv sync
@@ -46,15 +48,21 @@ build-mojo:
 			-o "$(MOJO_SO)"; \
 	fi
 
+build-web:
+	@if [ ! -f "$(WEB_DIR)/package.json" ]; then \
+		echo "Skipping build-web: $(WEB_DIR)/package.json is not present yet."; \
+	else \
+		cd "$(WEB_DIR)" && NODE_OPTIONS="$(NODE_OPTIONS)" npm run build; \
+	fi
+
 test:
 	uv run pytest -v
 
 lint:
 	uv run ruff check src tests
-	uv run mypy src
+	uv run mypy src tests
 
 check: lint test
 
 dev:
-	@echo "Tribikos dev server (FastAPI + Vite, NODE_OPTIONS=$(NODE_OPTIONS), PHYSICAL_CORES=$(PHYSICAL_CORES)) will be wired in Milestone 3."
-	@uv run tribikos --status
+	uv run --no-sync tribikos serve --host 127.0.0.1 --port 8000
