@@ -47,7 +47,7 @@ const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
   alpha_vol: 0.96,
   sigma_beam_rad: 0.02,
   hs_m: 0.8,
-  tp_s: 9.0,
+  tp_s: 10.0,
   damping_zeta: 0.35,
   t_n_pitch_s: 14.0,
   theta_max_override_rad: null,
@@ -101,7 +101,10 @@ export default function App() {
   const simReqIdRef = useRef(0);
   const sweepAbortRef = useRef<AbortController | null>(null);
   const sweepReqIdRef = useRef(0);
+  const benchAbortRef = useRef<AbortController | null>(null);
   const benchReqIdRef = useRef(0);
+  const engineRef = useRef<EngineName>(engine);
+  engineRef.current = engine;
   const autoSweepTriggeredForRef = useRef<string | null>(null);
 
   // 1. Bootstrap health & presets on mount
@@ -202,11 +205,22 @@ export default function App() {
     };
   }, [config, engine, romRevision, initialized]);
 
-  // Invalidate cached speedup badge whenever config or ROM changes
+  // Cancel any in-flight benchmark and invalidate speedup badge on config/ROM/engine change or unmount (B1)
   useEffect(() => {
+    benchAbortRef.current?.abort();
+    benchAbortRef.current = null;
     benchReqIdRef.current += 1;
+    setIsBenchmarking(false);
     setBenchmark(null);
-  }, [config, romRevision]);
+  }, [config, romRevision, engine]);
+
+  useEffect(() => {
+    return () => {
+      simAbortRef.current?.abort();
+      sweepAbortRef.current?.abort();
+      benchAbortRef.current?.abort();
+    };
+  }, []);
 
   const currentSweepFp = useMemo(
     () => sweepFingerprint(config, activeRom),
@@ -223,8 +237,9 @@ export default function App() {
       const reqId = ++sweepReqIdRef.current;
 
       const targetEngine = opts?.engineOverride ?? engine;
-      const stages = opts?.compact ? [1, 4, 8, 12] : undefined;
-      const concentrations = opts?.compact ? [1, 4, 8, 12, 15] : undefined;
+      const stages = opts?.compact ? [1, 6, 12] : undefined;
+      const concentrations = opts?.compact ? [2, 6, 12] : undefined;
+      const dtS = opts?.compact ? 300.0 : undefined;
 
       setSweepLoading(true);
       setSweepError(null);
@@ -235,6 +250,7 @@ export default function App() {
           engine: targetEngine,
           stages,
           concentrations,
+          dt_s: dtS,
           num_workers: health?.physical_cores_default ?? 2,
         },
         controller.signal,
@@ -288,25 +304,32 @@ export default function App() {
   // 4. Benchmark Both (Mojo AVX2 vs Python SciPy on active config)
   const handleBenchmarkBoth = useCallback(() => {
     if (isBenchmarking) return;
+    benchAbortRef.current?.abort();
+    const controller = new AbortController();
+    benchAbortRef.current = controller;
     const reqId = ++benchReqIdRef.current;
+    const startSimReqId = simReqIdRef.current;
+
     setIsBenchmarking(true);
     setApiError(null);
 
     void (async () => {
       try {
-        const mj = await postSimulate({ config, engine: "mojo" });
-        const py = await postSimulate({ config, engine: "python" });
-        if (benchReqIdRef.current !== reqId) return;
+        const mj = await postSimulate({ config, engine: "mojo" }, controller.signal);
+        const py = await postSimulate({ config, engine: "python" }, controller.signal);
+        if (controller.signal.aborted || benchReqIdRef.current !== reqId) return;
         const speedup = py.solve_time_ms / Math.max(mj.solve_time_ms, 1e-6);
         setBenchmark({
           mojoMs: mj.solve_time_ms,
           pythonMs: py.solve_time_ms,
           speedup,
         });
-        // Keep active engine response synchronized in UI
-        setSimulation(engine === "mojo" ? mj : py);
+        // Keep active engine response synchronized only if no newer simulation started
+        if (simReqIdRef.current === startSimReqId) {
+          setSimulation(engineRef.current === "mojo" ? mj : py);
+        }
       } catch (err) {
-        if (benchReqIdRef.current !== reqId) return;
+        if (controller.signal.aborted || benchReqIdRef.current !== reqId) return;
         if (err instanceof ApiError) {
           setApiError({ status: err.status, detail: err.detail });
         } else {
@@ -317,11 +340,12 @@ export default function App() {
         }
       } finally {
         if (benchReqIdRef.current === reqId) {
+          benchAbortRef.current = null;
           setIsBenchmarking(false);
         }
       }
     })();
-  }, [config, engine, isBenchmarking]);
+  }, [config, isBenchmarking]);
 
   // 5. ROM upload & reset
   const handleUploadRom = useCallback(async (rom: HydrodynamicROM) => {

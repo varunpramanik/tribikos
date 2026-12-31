@@ -48,12 +48,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
 
   const solarLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 24, r: 52, b: 32, l: 48 },
-      title: {
-        text: "Solar Irradiance (DNI / DHI) & Absorbed Boiler Power",
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 30, r: 54, b: 32, l: 48 },
       xaxis: {
         title: { text: "Local Solar Time (hr)", font: { size: 10 } },
         range: [0, 24],
@@ -72,7 +67,13 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
         rangemode: "tozero",
         showgrid: false,
       },
-      legend: { orientation: "h", y: 1.18, x: 0.5, xanchor: "center", font: { size: 10 } },
+      legend: {
+        orientation: "h",
+        y: 1.04,
+        yanchor: "bottom",
+        x: 0,
+        font: { size: 10 },
+      },
     }),
     [],
   );
@@ -109,12 +110,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
 
   const tempLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 24, r: 20, b: 32, l: 48 },
-      title: {
-        text: "Stage-1 Brine Temperature vs. Retrograde Scaling Thresholds",
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 30, r: 20, b: 32, l: 48 },
       xaxis: {
         title: { text: "Local Solar Time (hr)", font: { size: 10 } },
         range: [0, 24],
@@ -125,7 +121,13 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
         title: { text: "Temperature (°C)", font: { size: 10 } },
         gridcolor: "rgba(148,163,184,0.12)",
       },
-      legend: { orientation: "h", y: 1.18, x: 0.5, xanchor: "center", font: { size: 10 } },
+      legend: {
+        orientation: "h",
+        y: 1.04,
+        yanchor: "bottom",
+        x: 0,
+        font: { size: 10 },
+      },
     }),
     [],
   );
@@ -148,12 +150,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
 
   const flowLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 24, r: 20, b: 32, l: 48 },
-      title: {
-        text: "Hourly Freshwater Distillate Flow Rate",
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 12, r: 20, b: 32, l: 48 },
       xaxis: {
         title: { text: "Local Solar Time (hr)", font: { size: 10 } },
         range: [0, 24],
@@ -165,6 +162,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
         rangemode: "tozero",
         gridcolor: "rgba(148,163,184,0.12)",
       },
+      showlegend: false,
     }),
     [],
   );
@@ -175,23 +173,29 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
 
   return (
     <div className="space-y-3">
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          Solar Irradiance (DNI / DHI) &amp; Absorbed Boiler Power
+        </h3>
         <PlotlyChart
           data={solarData}
           layout={solarLayout}
-          height={195}
+          height={190}
           ariaLabel="24-hour DNI, DHI irradiance and absorbed solar thermal power chart"
         />
       </div>
 
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          Stage-1 Brine Temperature vs. Retrograde Scaling Thresholds
+        </h3>
         <PlotlyChart
           data={tempData}
           layout={tempLayout}
-          height={205}
+          height={195}
           ariaLabel="Stage-1 brine temperature trajectory compared against hemihydrate and alkaline scaling limits"
         />
-        <p className="mt-1 px-1.5 text-[11px] text-slate-400">
+        <p className="mt-1 px-1 text-[11px] text-slate-400">
           Plotted curve shows <span className="font-mono-num text-slate-300">60 s</span> sampled
           points (sampled min margin{" "}
           <span className="font-mono-num text-slate-200">
@@ -206,11 +210,14 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
         </p>
       </div>
 
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          Hourly Freshwater Distillate Flow Rate (L/hr)
+        </h3>
         <PlotlyChart
           data={flowData}
           layout={flowLayout}
-          height={175}
+          height={165}
           ariaLabel="24-hour hourly freshwater distillate production rate in liters per hour"
         />
       </div>

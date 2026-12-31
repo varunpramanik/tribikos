@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, Grid, Info, Loader2, Play, Zap } from "lucide-react";
+import { AlertTriangle, Grid, Info, Loader2, Play, ShieldAlert, Zap } from "lucide-react";
 import type { PlotClickEvent, PlotData, PlotLayout } from "plotly.js-dist-min";
 import type { EngineName, SimulateResponse, SweepResponse } from "../types/api";
 import {
@@ -40,6 +40,18 @@ export function ExergyTradespaceTab({
   const { energy_exergy: ee, config } = simulation;
 
   // --- Closed First-Law Energy Split (MJ) ---
+  const firstLawValuesMJ = useMemo(
+    () => [
+      ee.e_ap_inc_j / 1e6,
+      ee.e_loss_opt_j / 1e6,
+      ee.q_loss_1_total_j / 1e6,
+      ee.q_hull_total_j / 1e6,
+      ee.delta_h_streams_net_j / 1e6,
+      ee.delta_h_1_j / 1e6,
+    ],
+    [ee],
+  );
+
   const firstLawData = useMemo<PlotData[]>(() => {
     const labels = [
       "Incident Aperture E_ap",
@@ -49,20 +61,12 @@ export function ExergyTradespaceTab({
       "Net Streams ΔH_streams",
       "Boiler Storage ΔH₁",
     ];
-    const valuesMJ = [
-      ee.e_ap_inc_j / 1e6,
-      ee.e_loss_opt_j / 1e6,
-      ee.q_loss_1_total_j / 1e6,
-      ee.q_hull_total_j / 1e6,
-      ee.delta_h_streams_net_j / 1e6,
-      ee.delta_h_1_j / 1e6,
-    ];
     return [
       {
         type: "bar",
         orientation: "h",
         y: [...labels].reverse(),
-        x: [...valuesMJ].reverse(),
+        x: [...firstLawValuesMJ].reverse(),
         marker: {
           color: [
             "#a78bfa",
@@ -73,29 +77,28 @@ export function ExergyTradespaceTab({
             "#fbbf24",
           ],
         },
-        text: [...valuesMJ].reverse().map((v) => `${v.toFixed(2)} MJ`),
+        text: [...firstLawValuesMJ].reverse().map((v) => `${v.toFixed(2)} MJ`),
         textposition: "outside",
+        cliponaxis: false,
         textfont: { size: 10, color: "#cbd5e1" },
       },
     ];
-  }, [ee]);
+  }, [firstLawValuesMJ]);
 
-  const firstLawLayout = useMemo<PlotLayout>(
-    () => ({
-      margin: { t: 24, r: 58, b: 30, l: 148 },
-      title: {
-        text: "Closed 24-Hr First-Law Energy Balance (MJ)",
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+  const firstLawLayout = useMemo<PlotLayout>(() => {
+    const maxPos = firstLawValuesMJ.reduce((m, v) => Math.max(m, v), 0);
+    const minNeg = firstLawValuesMJ.reduce((m, v) => Math.min(m, v), 0);
+    return {
+      margin: { t: 8, r: 74, b: 32, l: 152 },
       xaxis: {
         title: { text: "Energy (MJ)", font: { size: 10 } },
+        range: [minNeg < 0 ? minNeg * 1.25 : 0, Math.max(1, maxPos * 1.24)],
         gridcolor: "rgba(148,163,184,0.12)",
       },
       yaxis: { automargin: true },
-    }),
-    [],
-  );
+      showlegend: false,
+    };
+  }, [firstLawValuesMJ]);
 
   // --- 2D Trade-Space Contour Heatmap ---
   const metricLabel =
@@ -104,6 +107,17 @@ export function ExergyTradespaceTab({
       : metric === "yield_liters_day"
         ? "Daily Yield (L/day)"
         : "Gain Output Ratio (GOR)";
+
+  const infeasibleCellCount = useMemo(() => {
+    if (!sweep) return 0;
+    let count = 0;
+    for (const row of sweep.cell_status_code) {
+      for (const code of row) {
+        if (code === -1) count += 1;
+      }
+    }
+    return count;
+  }, [sweep]);
 
   const heatmapData = useMemo<PlotData[]>(() => {
     if (!sweep) return [];
@@ -129,7 +143,7 @@ export function ExergyTradespaceTab({
         colorbar: {
           title: { text: metricLabel, side: "right", font: { size: 10 } },
           thickness: 12,
-          len: 0.9,
+          len: 0.92,
         },
         hovertemplate:
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
@@ -194,12 +208,7 @@ export function ExergyTradespaceTab({
 
   const heatmapLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 28, r: 72, b: 38, l: 48 },
-      title: {
-        text: `2D Trade-Space: ${metricLabel} with Gypsum Scaling Contours (click cell to apply)`,
-        font: { size: 11.5, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 12, r: 74, b: 38, l: 48 },
       xaxis: {
         title: { text: "Concentration Ratio C (×)", font: { size: 10 } },
         gridcolor: "rgba(148,163,184,0.12)",
@@ -209,9 +218,9 @@ export function ExergyTradespaceTab({
         dtick: 1,
         gridcolor: "rgba(148,163,184,0.12)",
       },
-      legend: { orientation: "h", y: 1.15, x: 0.5, xanchor: "center", font: { size: 10 } },
+      showlegend: false,
     }),
-    [metricLabel],
+    [],
   );
 
   function handlePlotClick(evt: PlotClickEvent) {
@@ -229,11 +238,14 @@ export function ExergyTradespaceTab({
   return (
     <div className="space-y-3">
       {/* Section 1: Closed First-Law Energy Split */}
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          Closed 24-Hr First-Law Energy Balance (MJ)
+        </h3>
         <PlotlyChart
           data={firstLawData}
           layout={firstLawLayout}
-          height={195}
+          height={185}
           ariaLabel="Closed First-Law 24-hour energy split across optical loss, receiver loss, hull rejection, streams, and boiler storage"
         />
       </div>
@@ -314,7 +326,7 @@ export function ExergyTradespaceTab({
           <div>
             <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
               <Grid className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-              Live 2D Trade-Space Explorer (Stages N × Concentration C)
+              Live 2D Trade-Space Explorer: {metricLabel} (click cell to apply)
             </h3>
             {sweep && (
               <p className="font-mono-num text-[10px] text-slate-400 mt-0.5">
@@ -332,35 +344,52 @@ export function ExergyTradespaceTab({
               </span>
             )}
 
+            {infeasibleCellCount > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/60 bg-rose-950/70 px-2 py-0.5 text-[10px] font-semibold text-rose-200"
+                title="One or more grid cells returned solver status -1 (INFEASIBLE_OR_NONCONVERGED)"
+              >
+                <ShieldAlert className="h-3 w-3 text-rose-300" aria-hidden="true" />
+                {infeasibleCellCount} infeasible cell{infeasibleCellCount > 1 ? "s" : ""}
+              </span>
+            )}
+
             <button
               type="button"
               disabled={sweepLoading}
-              onClick={() => onRunSweep()}
+              onClick={() =>
+                onRunSweep(
+                  engine === "python" && mojoAvailable ? { engineOverride: "mojo" } : undefined,
+                )
+              }
               className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/50 bg-cyan-950/60 px-2.5 py-1 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/70 disabled:opacity-50"
             >
               {sweepLoading ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : engine === "python" && mojoAvailable ? (
+                <Zap className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
               ) : (
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span>
                 {sweepLoading
                   ? "Running 2D Sweep…"
-                  : engine === "python"
-                    ? "Run Full Python Sweep (12×15)"
+                  : engine === "python" && mojoAvailable
+                    ? "Run Fast Mojo AVX2 Sweep (12×15)"
                     : "Run 2D Trade-Space Sweep"}
               </span>
             </button>
           </div>
         </div>
 
-        {/* Python Engine Sweep Guidance */}
+        {/* Accurate Python Engine Sweep Guidance (B6) */}
         {engine === "python" && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-100">
             <span>
-              A full 12 × 15 Python SciPy RK45 sweep runs 180 diurnal solves sequentially (~20–40 s).
+              Python SciPy RK45 takes ~15–28 s per cell (~40–80 min for a full 180-cell sequential
+              grid on Kaby Lake). Use Mojo AVX2 (12×15 in ~2–3 s) or run a coarse preview:
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {mojoAvailable && (
                 <button
                   type="button"
@@ -369,7 +398,7 @@ export function ExergyTradespaceTab({
                   className="inline-flex items-center gap-1 rounded border border-cyan-400/50 bg-cyan-950/70 px-2 py-0.5 text-[11px] font-medium text-cyan-100 hover:bg-cyan-900/70"
                 >
                   <Zap className="h-3 w-3 text-cyan-300" aria-hidden="true" />
-                  Fast Mojo AVX2 (12×15)
+                  Fast Mojo AVX2 (12×15, ~2–3 s)
                 </button>
               )}
               <button
@@ -378,13 +407,13 @@ export function ExergyTradespaceTab({
                 onClick={() => onRunSweep({ engineOverride: "python", compact: true })}
                 className="rounded border border-amber-400/50 bg-amber-950/70 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-900/70"
               >
-                Compact Python Preview (4×5)
+                3×3 Coarse Python Preview (~1–2 min)
               </button>
             </div>
           </div>
         )}
 
-        {/* Metric Toggle */}
+        {/* Metric Toggle + Non-Overlapping HTML Legend */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div
             role="group"
@@ -414,7 +443,11 @@ export function ExergyTradespaceTab({
             ))}
           </div>
 
-          <div className="flex items-center gap-3 text-[10px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-300">
+            <span className="inline-flex items-center gap-1">
+              <span className="font-mono-num font-bold text-cyan-300 text-xs leading-none">+</span>
+              Active Operating Point
+            </span>
             <span className="inline-flex items-center gap-1">
               <span className="inline-block h-0.5 w-4 bg-rose-500" />
               0.0 K Critical Gypsum
@@ -439,7 +472,7 @@ export function ExergyTradespaceTab({
           <PlotlyChart
             data={heatmapData}
             layout={heatmapLayout}
-            height={295}
+            height={285}
             ariaLabel="2D contour heatmap of daily freshwater yield across stage count N and concentration ratio C with gypsum scaling boundary curves"
             onClick={handlePlotClick}
           />

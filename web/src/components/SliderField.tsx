@@ -1,4 +1,4 @@
-import { useId, type CSSProperties } from "react";
+import { useEffect, useId, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { Info } from "lucide-react";
 
 interface SliderFieldProps {
@@ -34,14 +34,60 @@ export function SliderField({
   const clamped = Math.min(max, Math.max(min, value));
   const pct = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
 
+  const formattedVal =
+    Number.isInteger(step) && decimals === 0
+      ? String(Math.round(value))
+      : value.toFixed(decimals);
+
+  // Local draft string for glitch-free decimal typing (e.g. "", "7.", "0.50", "7.03")
+  const [draftText, setDraftText] = useState(formattedVal);
+  const [isFocused, setIsFocused] = useState(false);
+
+  useEffect(() => {
+    if (!isFocused) {
+      setDraftText(formattedVal);
+    }
+  }, [formattedVal, isFocused]);
+
   const sliderStyle = {
     "--slider-progress": `${pct.toFixed(2)}%`,
     ...(accentColor ? { "--slider-fill-color": accentColor } : {}),
   } as CSSProperties;
 
-  const formattedVal = Number.isInteger(step) && decimals === 0
-    ? String(Math.round(value))
-    : value.toFixed(decimals);
+  function commitDraft() {
+    const trimmed = draftText.trim();
+    if (trimmed === "") {
+      setDraftText(formattedVal);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraftText(formattedVal);
+      return;
+    }
+    const nextClamped = Math.min(max, Math.max(min, parsed));
+    const rounded = Number(nextClamped.toFixed(decimals));
+    onChange(rounded);
+    setDraftText(rounded.toFixed(decimals));
+  }
+
+  function handleNumericKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitDraft();
+      e.currentTarget.blur();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setDraftText(formattedVal);
+      e.currentTarget.blur();
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const delta = e.key === "ArrowUp" ? step : -step;
+      const nextClamped = Math.min(max, Math.max(min, Number((value + delta).toFixed(decimals))));
+      onChange(nextClamped);
+      setDraftText(nextClamped.toFixed(decimals));
+    }
+  }
 
   return (
     <div className="space-y-1">
@@ -65,16 +111,25 @@ export function SliderField({
         {showNumericInput ? (
           <div className="flex items-center gap-1">
             <input
-              type="number"
+              type="text"
+              inputMode="decimal"
               aria-label={`${label} numeric input (${unit})`}
-              min={min}
-              max={max}
-              step={step}
-              value={Number(value.toFixed(decimals))}
+              value={draftText}
+              onFocus={() => setIsFocused(true)}
+              onBlur={() => {
+                setIsFocused(false);
+                commitDraft();
+              }}
+              onKeyDown={handleNumericKeyDown}
               onChange={(e) => {
-                const parsed = Number(e.target.value);
-                if (Number.isFinite(parsed)) {
-                  onChange(Math.min(max, Math.max(min, parsed)));
+                const raw = e.target.value;
+                setDraftText(raw);
+                const trimmed = raw.trim();
+                if (trimmed !== "" && !/[.-]$/.test(trimmed)) {
+                  const parsed = Number(trimmed);
+                  if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+                    onChange(parsed);
+                  }
                 }
               }}
               className="font-mono-num w-16 rounded border border-slate-700 bg-slate-900/90 px-1.5 py-0.5 text-right text-xs text-cyan-200 focus:border-cyan-400"

@@ -29,6 +29,11 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
     [stages],
   );
 
+  const maxStageYield = useMemo(
+    () => stages.reduce((m, s) => Math.max(m, s.yield_liters_day), 0),
+    [stages],
+  );
+
   const tempBpeData = useMemo<PlotData[]>(
     () => [
       {
@@ -64,12 +69,7 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
 
   const tempBpeLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 28, r: 52, b: 30, l: 48 },
-      title: {
-        text: `Peak-Production Snapshot (t = ${peakTimeStr}): Stage Temps & Parasitic BPE`,
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 30, r: 52, b: 28, l: 48 },
       xaxis: { gridcolor: "rgba(148,163,184,0.12)" },
       yaxis: {
         title: { text: "Temperature (°C)", font: { size: 10 } },
@@ -82,9 +82,15 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         rangemode: "tozero",
         showgrid: false,
       },
-      legend: { orientation: "h", y: 1.18, x: 0.5, xanchor: "center", font: { size: 10 } },
+      legend: {
+        orientation: "h",
+        y: 1.04,
+        yanchor: "bottom",
+        x: 0,
+        font: { size: 10 },
+      },
     }),
-    [peakTimeStr],
+    [],
   );
 
   const yieldData = useMemo<PlotData[]>(
@@ -105,6 +111,7 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         },
         text: stages.map((s) => `${s.yield_liters_day.toFixed(2)} L`),
         textposition: "outside",
+        cliponaxis: false,
         textfont: { size: 10, color: "#cbd5e1" },
       },
     ],
@@ -113,20 +120,16 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
 
   const yieldLayout = useMemo<PlotLayout>(
     () => ({
-      margin: { t: 26, r: 16, b: 28, l: 48 },
-      title: {
-        text: "24-Hr Cumulative Freshwater Yield per Stage (L/day)",
-        font: { size: 12, color: "#e2e8f0" },
-        x: 0.01,
-      },
+      margin: { t: 18, r: 16, b: 28, l: 48 },
       xaxis: { gridcolor: "rgba(148,163,184,0.12)" },
       yaxis: {
         title: { text: "L / day", font: { size: 10 } },
-        rangemode: "tozero",
+        range: [0, Math.max(0.5, maxStageYield * 1.24)],
         gridcolor: "rgba(148,163,184,0.12)",
       },
+      showlegend: false,
     }),
-    [],
+    [maxStageYield],
   );
 
   return (
@@ -142,16 +145,22 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         </span>
       </div>
 
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          Peak-Production Snapshot (t = {peakTimeStr}): Stage Temps &amp; Parasitic BPE
+        </h3>
         <PlotlyChart
           data={tempBpeData}
           layout={tempBpeLayout}
-          height={215}
+          height={205}
           ariaLabel="Per-stage brine temperature, vapor saturation temperature, and parasitic BPE chart"
         />
       </div>
 
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2">
+      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 mb-1">
+          24-Hr Cumulative Freshwater Yield per Stage (L/day)
+        </h3>
         <PlotlyChart
           data={yieldData}
           layout={yieldLayout}
@@ -189,7 +198,10 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
                   key={st.stage_index}
                   className={isLimiting ? "bg-slate-900/80" : "hover:bg-slate-900/40"}
                 >
-                  <th scope="row" className="px-2.5 py-1.5 font-semibold text-slate-100 whitespace-nowrap">
+                  <th
+                    scope="row"
+                    className="px-2.5 py-1.5 font-semibold text-slate-100 whitespace-nowrap"
+                  >
                     S{st.stage_index}
                     {isLimiting && (
                       <span className="ml-1 text-[9px] text-cyan-300 font-sans uppercase">

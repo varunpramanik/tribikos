@@ -86,6 +86,7 @@ export function TelemetryDeck({
               type="button"
               role="tab"
               aria-selected={selected}
+              aria-controls={`telemetry-panel-${tab.id}`}
               tabIndex={selected ? 0 : -1}
               onClick={() => onTabChange(tab.id)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
@@ -111,6 +112,7 @@ export function TelemetryDeck({
         ) : (
           <>
             <div
+              id="telemetry-panel-diurnal"
               role="tabpanel"
               aria-labelledby="telemetry-tab-diurnal"
               hidden={activeTab !== "diurnal"}
@@ -119,6 +121,7 @@ export function TelemetryDeck({
             </div>
 
             <div
+              id="telemetry-panel-cascade"
               role="tabpanel"
               aria-labelledby="telemetry-tab-cascade"
               hidden={activeTab !== "cascade"}
@@ -127,6 +130,7 @@ export function TelemetryDeck({
             </div>
 
             <div
+              id="telemetry-panel-exergy"
               role="tabpanel"
               aria-labelledby="telemetry-tab-exergy"
               hidden={activeTab !== "exergy"}

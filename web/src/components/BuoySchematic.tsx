@@ -45,8 +45,16 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
   const focalSpill = optics?.focal_spill_warning ?? false;
   const visualTiltDeg = Math.min(36, thetaMaxDeg);
 
-  // Acceptance cone geometry anchored at concentrator dome focal mouth (cx=180, cy=146)
-  const coneLen = 116;
+  // Exact world coordinates of the rotated dome focal vertex (180, 146) pivoted around waterline (180, 226)
+  const pivotX = 180;
+  const pivotY = 226;
+  const domeFocalLocalY = 146;
+  const tiltRad = (visualTiltDeg * Math.PI) / 180;
+  const apX = pivotX + (pivotY - domeFocalLocalY) * Math.sin(tiltRad);
+  const apY = pivotY - (pivotY - domeFocalLocalY) * Math.cos(tiltRad);
+
+  // Acceptance cone geometry anchored at concentrator dome focal vertex (180, 146) inside rotated group
+  const coneLen = 114;
   const acceptRad = (Math.min(58, thetaAcceptDeg) * Math.PI) / 180;
   const coneDx = Math.sin(acceptRad) * coneLen;
   const coneDy = Math.cos(acceptRad) * coneLen;
@@ -59,6 +67,7 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
   const stageH = (stackHeight - gap * (nStages - 1)) / nStages;
 
   const peakTimeLabel = waterfall ? formatHoursHHMM(waterfall.t_peak_hours) : "--:--";
+  const flipZenithLabel = apX > 250;
 
   return (
     <section
@@ -96,13 +105,39 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
         </div>
       </div>
 
+      {/* Top Non-Overlapping Optical Telemetry Chips (replaces cramped SVG overlay box) */}
+      <div className="mt-2 grid grid-cols-3 gap-1.5 font-mono-num text-[11px]">
+        <div
+          className={`rounded-md border px-2 py-1 ${
+            focalSpill
+              ? "border-rose-500/60 bg-rose-950/35"
+              : "border-slate-800 bg-slate-950/75"
+          }`}
+        >
+          <div className="text-[9.5px] text-slate-400">Pitch Θₘₐₓ</div>
+          <div className={`font-semibold ${focalSpill ? "text-rose-200" : "text-slate-100"}`}>
+            ±{formatFixed(thetaMaxDeg, 1)}°
+          </div>
+        </div>
+        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-2 py-1">
+          <div className="text-[9.5px] text-slate-400">Accept ±θₐ</div>
+          <div className="font-semibold text-cyan-200">±{formatFixed(thetaAcceptDeg, 1)}°</div>
+        </div>
+        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-2 py-1">
+          <div className="text-[9.5px] text-slate-400">Noon η̄_cap</div>
+          <div className="font-semibold text-amber-200">
+            {optics ? `${(optics.wave_averaged_capture_noon * 100).toFixed(1)}%` : "—"}
+          </div>
+        </div>
+      </div>
+
       {/* Live SVG Cross-Section */}
-      <div className="relative flex-1 flex items-center justify-center min-h-[400px] py-2">
+      <div className="relative flex-1 flex items-center justify-center min-h-[370px] py-1.5">
         <svg
           role="img"
           aria-label={`Spar-buoy schematic at peak production ${peakTimeLabel}. Pitch amplitude ${formatFixed(thetaMaxDeg, 1)} degrees versus optical acceptance cone plus or minus ${formatFixed(thetaAcceptDeg, 1)} degrees across ${nStages} MED stages.`}
-          viewBox="0 0 360 490"
-          className="w-full max-w-[380px] h-auto max-h-[540px] select-none"
+          viewBox="0 0 360 482"
+          className="w-full max-w-[368px] h-auto max-h-[500px] select-none rounded-lg overflow-hidden"
         >
           <defs>
             <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
@@ -128,9 +163,9 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
           </defs>
 
           {/* Sky & Sea background */}
-          <rect x="0" y="0" width="360" height="226" rx="10" fill="url(#skyGrad)" />
+          <rect x="0" y="0" width="360" height={pivotY} fill="url(#skyGrad)" />
           <path
-            d="M 0 226 Q 45 218 90 226 T 180 226 T 270 226 T 360 226 L 360 490 L 0 490 Z"
+            d="M 0 226 Q 45 218 90 226 T 180 226 T 270 226 T 360 226 L 360 482 L 0 482 Z"
             fill="url(#seaGrad)"
           />
           <path
@@ -141,68 +176,55 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
             strokeOpacity="0.65"
           />
 
-          {/* Vertical Zenith Reference Axis */}
+          {/* Vertical Zenith 0° Reference Axis anchored directly at rotated focal vertex (apX, apY) */}
           <line
-            x1="180"
-            y1="14"
-            x2="180"
-            y2="226"
+            x1={apX.toFixed(2)}
+            y1="16"
+            x2={apX.toFixed(2)}
+            y2={apY.toFixed(2)}
             stroke="#64748b"
             strokeWidth="1"
             strokeDasharray="4 4"
-            strokeOpacity="0.6"
+            strokeOpacity="0.65"
           />
-          <text x="186" y="24" fill="#94a3b8" fontSize="9.5" fontFamily="monospace">
+          <text
+            x={(flipZenithLabel ? apX - 6 : apX + 6).toFixed(1)}
+            y="24"
+            textAnchor={flipZenithLabel ? "end" : "start"}
+            fill="#94a3b8"
+            fontSize="9.5"
+            fontFamily="monospace"
+          >
             Zenith 0°
           </text>
 
-          {/* Incoming Solar Beam Rays (aligned with sun / zenith) */}
-          {[-26, 0, 26].map((dx) => (
-            <g key={dx}>
-              <line
-                x1={180 + dx}
-                y1="26"
-                x2={180 + dx}
-                y2="128"
-                stroke="#fbbf24"
-                strokeWidth={dx === 0 ? "2" : "1.25"}
-                strokeOpacity={dx === 0 ? "0.9" : "0.55"}
-                strokeDasharray={dx === 0 ? undefined : "5 4"}
-              />
-              <polygon
-                points={`${180 + dx},132 ${180 + dx - 3.5},124 ${180 + dx + 3.5},124`}
-                fill="#fbbf24"
-                fillOpacity="0.85"
-              />
-            </g>
-          ))}
-
-          {/* Waterline & Sea Temperature Tag */}
-          <text x="10" y="218" fill="#7dd3fc" fontSize="9.5" fontFamily="monospace">
-            Waterline (Hₛ={formatFixed(simulation?.config.hs_m, 1)}m)
+          {/* Waterline Tag */}
+          <text x="10" y="216" fill="#7dd3fc" fontSize="9.5" fontFamily="monospace">
+            Waterline (Hₛ={formatFixed(simulation?.config.hs_m, 1)} m)
           </text>
-          <text x="10" y="242" fill="#38bdf8" fontSize="9.5" fontFamily="monospace">
+          <text x="10" y="241" fill="#38bdf8" fontSize="9.5" fontFamily="monospace">
             T_sea = {simulation ? formatFixed(simulation.config.t_sea_k - 273.15, 1) : "—"} °C
           </text>
 
           {/* Tilted Spar Buoy Assembly pivoted around waterline center (180, 226) */}
-          <g transform={`rotate(${visualTiltDeg.toFixed(2)}, 180, 226)`}>
-            {/* Acceptance Cone ±θ_accept */}
+          <g transform={`rotate(${visualTiltDeg.toFixed(2)}, ${pivotX}, ${pivotY})`}>
+            {/* Acceptance Cone ±θ_accept anchored at local focal vertex (180, 146) */}
             <polygon
-              points={`180,146 ${(180 - coneDx).toFixed(1)},${(146 - coneDy).toFixed(1)} ${(180 + coneDx).toFixed(1)},${(146 - coneDy).toFixed(1)}`}
+              points={`${pivotX},${domeFocalLocalY} ${(pivotX - coneDx).toFixed(1)},${(domeFocalLocalY - coneDy).toFixed(1)} ${(pivotX + coneDx).toFixed(1)},${(domeFocalLocalY - coneDy).toFixed(1)}`}
               fill={focalSpill ? "url(#coneGradSpill)" : "url(#coneGradOk)"}
               stroke={focalSpill ? "#fb7185" : "#22d3ee"}
-              strokeWidth="1.25"
+              strokeWidth="1.35"
               strokeDasharray="4 3"
             />
+            {/* Optical axis centerline */}
             <line
-              x1="180"
-              y1="146"
-              x2="180"
-              y2={146 - coneLen}
+              x1={pivotX}
+              y1={domeFocalLocalY}
+              x2={pivotX}
+              y2={domeFocalLocalY - coneLen}
               stroke={focalSpill ? "#fda4af" : "#67e8f9"}
-              strokeWidth="1"
-              strokeOpacity="0.7"
+              strokeWidth="1.15"
+              strokeOpacity="0.85"
             />
 
             {/* Faceted Concentrator Dome (Fresnel / CPC) */}
@@ -212,7 +234,6 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
               stroke="#7dd3fc"
               strokeWidth="1.8"
             />
-            {/* Facet grooves */}
             <path
               d="M 136 168 Q 146 136 180 132 Q 214 136 224 168"
               fill="none"
@@ -221,7 +242,7 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
               strokeOpacity="0.55"
             />
 
-            {/* Quartz Window */}
+            {/* Quartz Receiver Window */}
             <rect
               x="148"
               y="174"
@@ -233,15 +254,6 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
               stroke="#38bdf8"
               strokeWidth="1"
             />
-            <text
-              x="246"
-              y="174"
-              fill="#cbd5e1"
-              fontSize="8.5"
-              fontFamily="monospace"
-            >
-              Quartz Win
-            </text>
 
             {/* Buoyancy Collar / Floatation Ring */}
             <rect
@@ -375,108 +387,63 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
             >
               Hull Condenser
             </text>
-          </g>
 
-          {/* Pitch Angle Arc Callout */}
-          <g transform="translate(248, 36)">
-            <rect
-              x="0"
-              y="0"
-              width="102"
-              height="52"
-              rx="6"
-              fill="#0b1326"
-              fillOpacity="0.9"
-              stroke={focalSpill ? "#f43f5e" : "#334155"}
+            {/* Focal Target Dot at exact local vertex (180, 146) */}
+            <circle
+              cx={pivotX}
+              cy={domeFocalLocalY}
+              r="2.8"
+              fill={focalSpill ? "#fda4af" : "#67e8f9"}
+              stroke="#020617"
               strokeWidth="1"
             />
-            <text x="8" y="16" fill="#94a3b8" fontSize="9" fontFamily="monospace">
-              Pitch Θₘₐₓ:
-            </text>
-            <text
-              x="94"
-              y="16"
-              textAnchor="end"
-              fill={focalSpill ? "#fda4af" : "#e2e8f0"}
-              fontSize="9.5"
-              fontWeight="700"
-              fontFamily="monospace"
-            >
-              ±{formatFixed(thetaMaxDeg, 1)}°
-            </text>
-            <text x="8" y="31" fill="#94a3b8" fontSize="9" fontFamily="monospace">
-              Accept ±θₐ:
-            </text>
-            <text
-              x="94"
-              y="31"
-              textAnchor="end"
-              fill="#67e8f9"
-              fontSize="9.5"
-              fontWeight="700"
-              fontFamily="monospace"
-            >
-              ±{formatFixed(thetaAcceptDeg, 1)}°
-            </text>
-            <text x="8" y="45" fill="#94a3b8" fontSize="8.5" fontFamily="monospace">
-              Noon η̄_cap:
-            </text>
-            <text
-              x="94"
-              y="45"
-              textAnchor="end"
-              fill="#fde68a"
-              fontSize="9"
-              fontWeight="700"
-              fontFamily="monospace"
-            >
-              {optics ? `${(optics.wave_averaged_capture_noon * 100).toFixed(1)}%` : "—"}
-            </text>
           </g>
 
-          {/* Submerged Hull Heat-Rejection Callout */}
-          <g transform="translate(8, 396)">
-            <rect
-              x="0"
-              y="0"
-              width="112"
-              height="44"
-              rx="6"
-              fill="#0b1326"
-              fillOpacity="0.9"
-              stroke="#0284c7"
-              strokeWidth="1"
+          {/* Collimated Incoming Solar Beam Rays terminating at exact rotated focal vertex (apX, apY) */}
+          {[-24, 24].map((dxRay) => (
+            <line
+              key={dxRay}
+              x1={(apX + dxRay).toFixed(2)}
+              y1="26"
+              x2={(apX + dxRay).toFixed(2)}
+              y2={(apY - 12).toFixed(2)}
+              stroke="#fbbf24"
+              strokeWidth="1.15"
+              strokeOpacity="0.38"
+              strokeDasharray="5 4"
             />
-            <text x="8" y="15" fill="#7dd3fc" fontSize="8.5" fontFamily="monospace">
-              U_hull,eff:
-            </text>
-            <text
-              x="104"
-              y="15"
-              textAnchor="end"
-              fill="#f1f5f9"
-              fontSize="9"
-              fontWeight="700"
-              fontFamily="monospace"
-            >
-              {optics ? `${Math.round(optics.u_hull_eff_w_m2_k)}` : "—"} W/m²K
-            </text>
-            <text x="8" y="33" fill="#7dd3fc" fontSize="8.5" fontFamily="monospace">
-              Q̇_hull peak:
-            </text>
-            <text
-              x="104"
-              y="33"
-              textAnchor="end"
-              fill="#38bdf8"
-              fontSize="9"
-              fontWeight="700"
-              fontFamily="monospace"
-            >
-              {waterfall ? `${Math.round(waterfall.q_hull_peak_w)} W` : "—"}
-            </text>
-          </g>
+          ))}
+          <line
+            x1={apX.toFixed(2)}
+            y1="26"
+            x2={apX.toFixed(2)}
+            y2={apY.toFixed(2)}
+            stroke="#fbbf24"
+            strokeWidth="2.1"
+            strokeOpacity="0.95"
+          />
+          <polygon
+            points={`${apX.toFixed(2)},${(apY - 3).toFixed(2)} ${(apX - 3.8).toFixed(2)},${(apY - 11).toFixed(2)} ${(apX + 3.8).toFixed(2)},${(apY - 11).toFixed(2)}`}
+            fill="#fbbf24"
+            fillOpacity="0.95"
+          />
         </svg>
+      </div>
+
+      {/* Bottom Non-Overlapping Hull Condenser Stat Chips (replaces cramped SVG overlay box) */}
+      <div className="mb-2 grid grid-cols-2 gap-1.5 font-mono-num text-[11px]">
+        <div className="rounded-md border border-sky-500/35 bg-sky-950/30 px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <span className="text-[10px] text-sky-300">U_hull,eff</span>
+          <strong className="text-slate-100">
+            {optics ? `${Math.round(optics.u_hull_eff_w_m2_k)}` : "—"} W/(m²·K)
+          </strong>
+        </div>
+        <div className="rounded-md border border-sky-500/35 bg-sky-950/30 px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <span className="text-[10px] text-sky-300">Q̇_hull peak</span>
+          <strong className="text-sky-200">
+            {waterfall ? `${Math.round(waterfall.q_hull_peak_w)} W` : "—"}
+          </strong>
+        </div>
       </div>
 
       {/* Bottom Legend & Quick Diagnostics */}

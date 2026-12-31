@@ -39,18 +39,30 @@ function ExplainerBuoySvg({
   accentHex,
 }: MiniBuoyProps) {
   const axisAngleDeg = restAngleDeg + pitchDeg;
-  const pivotX = 150;
-  const pivotY = 166;
-  const coneLen = 112;
+  const offAxisErrDeg = Math.abs(axisAngleDeg - sunAngleDeg);
+
+  // Single shared gimbal focal vertex so the cone vertex NEVER translates (0.00 px parallax)
+  const focalX = 150;
+  const focalY = 158;
+  const waterlineY = 168;
+  const coneLen = 126;
   const halfRad = (Math.min(45, acceptHalfDeg) * Math.PI) / 180;
   const dx = Math.sin(halfRad) * coneLen;
   const dy = Math.cos(halfRad) * coneLen;
 
-  // Sun vector line from top towards buoy focal point
+  // Stationary Sun orb & principal incident Sun ray terminating at exact focal vertex (focalX, focalY)
   const sunRad = (sunAngleDeg * Math.PI) / 180;
   const sunLen = 128;
-  const sunX = pivotX + Math.sin(sunRad) * sunLen;
-  const sunY = pivotY - 22 - Math.cos(sunRad) * sunLen;
+  const sunX = focalX + Math.sin(sunRad) * sunLen;
+  const sunY = focalY - Math.cos(sunRad) * sunLen;
+
+  // Perpendicular unit vector for subtle parallel collimated side-rays
+  const perpX = Math.cos(sunRad);
+  const perpY = Math.sin(sunRad);
+  const sideOffsets = [-26, 26];
+
+  // Flip Sun label to left of orb when near right edge so Sun 60° never clips
+  const flipSunLabel = sunX > 220;
 
   return (
     <div
@@ -62,7 +74,7 @@ function ExplainerBuoySvg({
     >
       <div className="flex items-start justify-between gap-2 mb-1.5">
         <div>
-          <h2 className="text-xs font-semibold text-slate-100">{title}</h2>
+          <h3 className="text-xs font-semibold text-slate-100">{title}</h3>
           <p className="text-[11px] text-slate-400">{subtitle}</p>
         </div>
         <span
@@ -78,82 +90,89 @@ function ExplainerBuoySvg({
 
       <svg
         role="img"
-        aria-label={`${title}: optical axis at ${axisAngleDeg.toFixed(1)} degrees, Sun at ${sunAngleDeg.toFixed(1)} degrees, currently ${aligned ? "aligned" : "off-axis"}`}
+        aria-label={`${title}: hull pitch ${pitchDeg.toFixed(1)} degrees, optical axis ${axisAngleDeg.toFixed(1)} degrees, Sun at ${sunAngleDeg.toFixed(1)} degrees, off-axis error ${offAxisErrDeg.toFixed(1)} degrees, currently ${aligned ? "aligned" : "off-axis"}`}
         viewBox="0 0 300 220"
-        className="w-full h-[205px] select-none"
+        className="w-full h-[205px] select-none rounded-lg overflow-hidden"
       >
-        <rect x="0" y="0" width="300" height="166" rx="8" fill="#070d1c" />
-        <rect x="0" y="166" width="300" height="54" rx="0" fill="#08243d" fillOpacity="0.85" />
+        {/* Sky & Water Backdrop */}
+        <rect x="0" y="0" width="300" height={waterlineY} fill="#070d1c" />
+        <rect
+          x="0"
+          y={waterlineY}
+          width="300"
+          height={220 - waterlineY}
+          fill="#08243d"
+          fillOpacity="0.88"
+        />
         <line
           x1="0"
-          y1="166"
+          y1={waterlineY}
           x2="300"
-          y2="166"
+          y2={waterlineY}
           stroke="#38bdf8"
           strokeWidth="1.5"
           strokeOpacity="0.65"
         />
 
-        {/* Zenith 0° dashed guide */}
+        {/* Vertical Zenith 0° Reference Guide terminating at (focalX, focalY) */}
         <line
-          x1={pivotX}
-          y1="12"
-          x2={pivotX}
-          y2="166"
+          x1={focalX}
+          y1="14"
+          x2={focalX}
+          y2={focalY}
           stroke="#475569"
           strokeWidth="1"
           strokeDasharray="3 4"
         />
-        <text x={pivotX - 10} y="20" fill="#64748b" fontSize="9" fontFamily="monospace">
-          0°
-        </text>
-
-        {/* Sun Ray & Orb */}
-        <line
-          x1={sunX}
-          y1={sunY}
-          x2={pivotX}
-          y2={pivotY - 22}
-          stroke="#fbbf24"
-          strokeWidth={aligned ? "2.6" : "1.6"}
-          strokeOpacity={aligned ? "1" : "0.65"}
-          strokeDasharray={aligned ? undefined : "5 4"}
-        />
-        <circle
-          cx={sunX}
-          cy={sunY}
-          r="9"
-          fill="#fbbf24"
-          fillOpacity={aligned ? "1" : "0.8"}
-          stroke="#fef08a"
-          strokeWidth="1.5"
-        />
         <text
-          x={Math.min(256, sunX + 12)}
-          y={Math.max(16, sunY + 3)}
-          fill="#fde68a"
+          x={focalX - 10}
+          y="22"
+          textAnchor="end"
+          fill="#64748b"
           fontSize="9"
           fontFamily="monospace"
         >
-          Sun {sunAngleDeg.toFixed(0)}°
+          0°
         </text>
 
-        {/* Rocking Buoy Hull (rotates by pitchDeg) */}
-        <g transform={`rotate(${pitchDeg.toFixed(2)}, ${pivotX}, ${pivotY})`}>
-          {/* Spar body */}
+        {/* Subtle Parallel Collimated Side-Rays in Sky Background */}
+        {sideOffsets.map((off) => {
+          const sx1 = sunX + perpX * off;
+          const sy1 = sunY + perpY * off;
+          const sx2 = focalX + perpX * off;
+          const sy2 = focalY + perpY * off;
+          return (
+            <line
+              key={off}
+              x1={sx1.toFixed(1)}
+              y1={sy1.toFixed(1)}
+              x2={sx2.toFixed(1)}
+              y2={Math.min(waterlineY - 4, sy2).toFixed(1)}
+              stroke="#fbbf24"
+              strokeWidth="1"
+              strokeOpacity="0.18"
+              strokeDasharray="4 4"
+            />
+          );
+        })}
+
+        {/* Rocking Buoy Hull pivoted directly around (focalX, focalY) */}
+        <g transform={`rotate(${pitchDeg.toFixed(2)}, ${focalX}, ${focalY})`}>
+          {/* Submerged spar body */}
           <rect
-            x={pivotX - 16}
-            y={pivotY - 12}
+            x={focalX - 16}
+            y={focalY + 13}
             width="32"
-            height="52"
+            height="42"
             rx="5"
             fill="#1e293b"
             stroke="#64748b"
             strokeWidth="1.5"
           />
+          {/* Floatation collar */}
           <rect
-            x={pivotX - 28}
-            y={pivotY - 10}
+            x={focalX - 28}
+            y={focalY + 5}
             width="56"
             height="9"
             rx="4"
@@ -161,42 +180,105 @@ function ExplainerBuoySvg({
             stroke="#94a3b8"
             strokeWidth="1"
           />
-          {/* Dome mount rotated by restAngleDeg relative to hull */}
-          <g transform={`rotate(${restAngleDeg.toFixed(2)}, ${pivotX}, ${pivotY - 22})`}>
-            {/* Acceptance Cone ±Δ */}
-            <polygon
-              points={`${pivotX},${pivotY - 22} ${(pivotX - dx).toFixed(1)},${(pivotY - 22 - dy).toFixed(1)} ${(pivotX + dx).toFixed(1)},${(pivotY - 22 - dy).toFixed(1)}`}
-              fill={aligned ? "#fbbf24" : accentHex}
-              fillOpacity={aligned ? "0.34" : "0.14"}
-              stroke={aligned ? "#fde047" : accentHex}
-              strokeWidth={aligned ? "1.8" : "1.2"}
-              strokeDasharray="4 3"
-            />
-            <line
-              x1={pivotX}
-              y1={pivotY - 22}
-              x2={pivotX}
-              y2={pivotY - 22 - coneLen}
-              stroke={aligned ? "#fef08a" : accentHex}
-              strokeWidth="1.2"
-            />
-            {/* Concentrator Lens Dome */}
-            <path
-              d={`M ${pivotX - 18} ${pivotY - 14} Q ${pivotX} ${pivotY - 36} ${pivotX + 18} ${pivotY - 14} Z`}
-              fill={aligned ? "#fde68a" : "#bae6fd"}
-              fillOpacity="0.4"
-              stroke={aligned ? "#fbbf24" : accentHex}
-              strokeWidth="1.6"
-            />
-          </g>
         </g>
 
-        {/* Bottom angle readout */}
-        <text x="10" y="208" fill="#cbd5e1" fontSize="9.5" fontFamily="monospace">
-          Axis: {axisAngleDeg >= 0 ? "+" : ""}
-          {axisAngleDeg.toFixed(1)}° · Error: {Math.abs(axisAngleDeg - sunAngleDeg).toFixed(1)}°
+        {/* Concentrator Dome, Optical Axis Centerline & ±Δ° Acceptance Cone anchored at (focalX, focalY) */}
+        <g transform={`rotate(${axisAngleDeg.toFixed(2)}, ${focalX}, ${focalY})`}>
+          <polygon
+            points={`${focalX},${focalY} ${(focalX - dx).toFixed(2)},${(focalY - dy).toFixed(2)} ${(focalX + dx).toFixed(2)},${(focalY - dy).toFixed(2)}`}
+            fill={aligned ? "#fbbf24" : accentHex}
+            fillOpacity={aligned ? "0.34" : "0.14"}
+            stroke={aligned ? "#fde047" : accentHex}
+            strokeWidth={aligned ? "1.8" : "1.2"}
+            strokeDasharray="4 3"
+          />
+          {/* Optical axis centerline */}
+          <line
+            x1={focalX}
+            y1={focalY}
+            x2={focalX}
+            y2={focalY - coneLen}
+            stroke={aligned ? "#fef08a" : accentHex}
+            strokeWidth="1.25"
+            strokeOpacity="0.9"
+          />
+          {/* Concentrator lens dome centered around (focalX, focalY) */}
+          <path
+            d={`M ${focalX - 18} ${focalY + 5} Q ${focalX} ${focalY - 17} ${focalX + 18} ${focalY + 5} Z`}
+            fill={aligned ? "#fde68a" : "#bae6fd"}
+            fillOpacity="0.4"
+            stroke={aligned ? "#fbbf24" : accentHex}
+            strokeWidth="1.6"
+          />
+        </g>
+
+        {/* Principal Incident Sun Ray terminating at the exact cone vertex (focalX, focalY) */}
+        <line
+          x1={sunX.toFixed(2)}
+          y1={sunY.toFixed(2)}
+          x2={focalX}
+          y2={focalY}
+          stroke="#fbbf24"
+          strokeWidth={aligned ? "2.4" : "1.5"}
+          strokeOpacity={aligned ? "1" : "0.75"}
+          strokeDasharray={aligned ? undefined : "5 4"}
+        />
+
+        {/* Stationary Sun Orb & Clip-Safe Label */}
+        <circle
+          cx={sunX.toFixed(2)}
+          cy={sunY.toFixed(2)}
+          r="8.5"
+          fill="#fbbf24"
+          fillOpacity={aligned ? "1" : "0.85"}
+          stroke="#fef08a"
+          strokeWidth="1.5"
+        />
+        <text
+          x={flipSunLabel ? sunX - 13 : sunX + 13}
+          y={Math.max(16, sunY + 3)}
+          textAnchor={flipSunLabel ? "end" : "start"}
+          fill="#fde68a"
+          fontSize="9"
+          fontFamily="monospace"
+        >
+          Sun {sunAngleDeg.toFixed(0)}°
         </text>
+
+        {/* Crisp Gimbal Focal Target Dot at exact concurrency point (focalX, focalY) */}
+        <circle
+          cx={focalX}
+          cy={focalY}
+          r="2.8"
+          fill={aligned ? "#fef08a" : accentHex}
+          stroke="#020617"
+          strokeWidth="1"
+        />
       </svg>
+
+      {/* Clean HTML Monospace Footer Bar (zero SVG hull-over-text collision) */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800/80 bg-slate-900/75 px-2.5 py-1 font-mono-num text-[11px]">
+        <span className="text-slate-400">
+          Hull Pitch:{" "}
+          <strong className="text-slate-200">
+            {pitchDeg >= 0 ? "+" : ""}
+            {pitchDeg.toFixed(1)}°
+          </strong>
+        </span>
+        <span className="text-slate-400">
+          Optical Axis:{" "}
+          <strong className="text-cyan-200">
+            {axisAngleDeg >= 0 ? "+" : ""}
+            {axisAngleDeg.toFixed(1)}°
+          </strong>
+        </span>
+        <span className="text-slate-400">
+          Off-Axis Error:{" "}
+          <strong className={aligned ? "text-amber-200" : "text-slate-200"}>
+            {offAxisErrDeg.toFixed(1)}°
+          </strong>
+        </span>
+      </div>
     </div>
   );
 }
@@ -275,7 +357,13 @@ export function WavePitchExplainerModal({
   const [acceptHalfDeg, setAcceptHalfDeg] = useState(4);
   const [tpS, setTpS] = useState(14);
 
-  const [isPlaying, setIsPlaying] = useState(true);
+  // Respect prefers-reduced-motion on initial playback state
+  const [isPlaying, setIsPlaying] = useState(() => {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+    return true;
+  });
   const [speed, setSpeed] = useState<0.25 | 0.5 | 1>(0.5);
   const [timeS, setTimeS] = useState(0);
 
@@ -371,7 +459,8 @@ export function WavePitchExplainerModal({
     pitchState.maxSpeedDegS > 1e-6
       ? (pitchState.angularSpeedDegS / pitchState.maxSpeedDegS) * 100
       : 0;
-  const isTurnaroundDwell = speedPct < 35 && thetaMaxDeg > 0;
+  const isCalm = thetaMaxDeg === 0;
+  const isTurnaroundDwell = !isCalm && speedPct < 35;
 
   function loadHighPitchReversal() {
     setThetaMaxDeg(30);
@@ -412,9 +501,9 @@ export function WavePitchExplainerModal({
             <Compass className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
-            <h1 id="wave-pitch-explainer-title" className="text-base font-bold text-slate-50">
+            <h2 id="wave-pitch-explainer-title" className="text-base font-bold text-slate-50">
               When can a fixed mount catch more sunlight?
-            </h1>
+            </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               A rocking buoy whips fastest through its upright center (0°) and slows nearly to a
               stop at each wave turnaround (±Θₘₐₓ). Your main workbench simulation remains untouched.
@@ -571,19 +660,29 @@ export function WavePitchExplainerModal({
                 <div className="h-2.5 w-24 overflow-hidden rounded-full bg-slate-800">
                   <div
                     className={`h-full transition-all duration-75 ${
-                      isTurnaroundDwell ? "bg-amber-400" : "bg-cyan-400"
+                      isCalm
+                        ? "bg-slate-500"
+                        : isTurnaroundDwell
+                          ? "bg-amber-400"
+                          : "bg-cyan-400"
                     }`}
                     style={{ width: `${speedPct.toFixed(1)}%` }}
                   />
                 </div>
                 <span
                   className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                    isTurnaroundDwell
-                      ? "bg-amber-950/80 text-amber-200 border border-amber-500/50"
-                      : "bg-cyan-950/80 text-cyan-200 border border-cyan-500/40"
+                    isCalm
+                      ? "bg-slate-800 text-slate-300 border border-slate-600/60"
+                      : isTurnaroundDwell
+                        ? "bg-amber-950/80 text-amber-200 border border-amber-500/50"
+                        : "bg-cyan-950/80 text-cyan-200 border border-cyan-500/40"
                   }`}
                 >
-                  {isTurnaroundDwell ? "Slow Turnaround Dwell" : "Fast Center Crossing"}
+                  {isCalm
+                    ? "Calm / Stationary"
+                    : isTurnaroundDwell
+                      ? "Slow Turnaround Dwell"
+                      : "Fast Center Crossing"}
                 </span>
               </div>
             </div>
@@ -591,7 +690,7 @@ export function WavePitchExplainerModal({
 
           {/* Timeline Scrubber */}
           <div className="space-y-2">
-            <label htmlFor="explainer-scrubber" className="sr-only">
+            <label htmlFor="explainer-scrubber" className="visually-hidden">
               Scrub wave cycle time
             </label>
             <input
@@ -713,8 +812,8 @@ export function WavePitchExplainerModal({
             </div>
             <p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
               Exact analytical <span className="font-mono-num">arcsin</span> integral (independent
-              of animation frame rate) for a hard <span className="font-mono-num">±{acceptHalfDeg}°</span>{" "}
-              cutoff.
+              of animation frame rate) for a hard{" "}
+              <span className="font-mono-num">±{acceptHalfDeg}°</span> cutoff.
             </p>
           </div>
 
