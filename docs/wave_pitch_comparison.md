@@ -104,7 +104,7 @@ The turnaround reversal in Section 1 is a **real mathematical property of a mono
 | **Equal-RMS Irregular Gaussian** (hard cone, $\sigma_{\text{beam}} = 0$) | **`14.96%`** | `5.57%` | **Idealized Tracking** (reversal disappears) |
 | **Equal-RMS Irregular Gaussian** (solver optics, $\sigma_{\text{beam}} = 0.020\text{ rad}$) | **`14.93%`** | `5.58%` | **Idealized Tracking** (reversal disappears) |
 
-See [`notebooks/colab_level2_surrogate.ipynb`](../notebooks/colab_level2_surrogate.ipynb) (§5) for the full JONSWAP ($\gamma = 3.3$) spectral pitch integration across all four Tribikos sea-state presets.
+See [`notebooks/colab_level2_surrogate.ipynb`](../notebooks/colab_level2_surrogate.ipynb) (§5) for the full JONSWAP ($\gamma = 3.3$) spectral pitch integration across all four Tribikos sea-state presets. Note the two distinct comparisons in §5: §5B holds RMS *pitch* fixed ($\sigma_\theta = \Theta_{\max}/\sqrt{2}$) to isolate pitch PDF shape, whereas §5C holds the preset parameter $H_s$ fixed—where Tribikos's regular-wave slope treats $H_s$ as peak-to-trough height ($A_w = H_s/2 \implies \sigma_\eta = H_s/(2\sqrt{2}) \approx 0.354\,H_s$) while JONSWAP defines $H_s = 4\sigma_\eta$ ($\sigma_\eta = 0.250\,H_s$). Adding an equal-elevation-RMS regular control ($H_{\text{eq}} = H_s/\sqrt{2}$) in §5C separates this normalization difference from broadband spectral spreading near the `14.0 s` pitch resonance.
 
 ### 3.2 Additional Real-Ocean Caveats Beyond 1D Sinusoidal Pitch
 

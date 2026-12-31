@@ -245,6 +245,9 @@ def test_colab_notebook_structure_executed_outputs_and_sobol_capytaine_coverage(
     assert "Holdout Max |Err|" in full_output
     assert "Cubic RBF" in full_output
     assert "0 identical training rows" in full_output
+    assert "mean per single output" in full_output
+    assert "Eq-Elev Mono RMS" in full_output
+    assert "if HAS_CAPYTAINE:" in full_source
 
 
 def test_wave_pitch_irregular_gaussian_sea_eliminates_fixed_zenith_reversal_and_docs() -> None:
