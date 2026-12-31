@@ -141,6 +141,8 @@ def test_simulate_mojo_vs_python_parity_and_tabs(
     assert mj["first_failed_time_s"] is None
     assert mj["first_failed_time_hours"] is None
     assert mj["last_valid_step_index"] == 1440
+    assert mj["last_valid_time_s"] == pytest.approx(86400.0)
+    assert mj["last_valid_time_hours"] == pytest.approx(24.0)
 
     # --- Zone 1 KPIs & Single-Boundary kg -> L Conversion ---
     km, kp = mj["kpis"], py["kpis"]
@@ -411,15 +413,59 @@ def test_simulate_astra_2stage_borderline_ramp_limiting_stage(
 
 
 # ===========================================================================
-# 4. Astra Blocker #1 — Failed Runs (status=-1), Mixed 2x2 Sweep & 8 m^2 Run
+# 4. Astra Blocker #1 & PR #4 Re-Review — Failed Runs (status=-1) Withholding
 # ===========================================================================
+_WITHHELD_KPI_FIELDS: tuple[str, ...] = (
+    "audit_passed",
+    "m_distillate_total_kg",
+    "gor",
+    "q_solar_total_j",
+    "q_loss_1_total_j",
+    "q_hull_total_j",
+    "exergy_thermal_in_total_j",
+    "residual_water_mass",
+    "residual_salt_mass",
+    "residual_energy",
+    "yield_liters",
+    "specific_yield_l_m2",
+    "yield_liters_day",
+    "specific_yield_l_m2_day",
+    "specific_thermal_energy_kwh_m3",
+)
+
+_WITHHELD_ENERGY_EXERGY_FIELDS: tuple[str, ...] = (
+    "e_ap_inc_j",
+    "e_loss_opt_j",
+    "q_solar_total_j",
+    "q_loss_1_total_j",
+    "q_hull_total_j",
+    "delta_h_streams_net_j",
+    "delta_h_1_j",
+    "exergy_thermal_in_j",
+    "exergy_loss_1_j",
+    "w_rev_bench_j",
+    "exergy_unalloc_j",
+)
+
+_MASKED_DIURNAL_CHANNELS: tuple[str, ...] = (
+    "t_1_c",
+    "t_crit_stage1_hemi_c",
+    "s_1_g_kg",
+    "distillate_rate_l_hr",
+    "q_solar_w",
+    "q_loss_1_w",
+    "q_hull_w",
+    "sampled_min_scaling_margin_k_series",
+)
+
+
 def test_failed_12m2_run_mixed_sweep_and_completed_8m2_scaling_run(
     client: TestClient,
 ) -> None:
-    """Verify failed 12 m^2 San Diego run suppression, 2x2 sweep masking & 8 m^2 completed run."""
+    """Verify failed 12 m^2 San Diego withholding, 2x2 sweep masking & 8 m^2 completed run."""
     sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
 
-    # 1. Failed 12.00 m^2 San Diego run (Mojo & Python)
+    # 1. Failed 12.00 m^2 San Diego run (Mojo & Python): withhold all partial totals
     cfg_12 = {**sd_base, "aperture_area_m2": 12.0}
     resp_mj = client.post("/api/simulate", json={"config": cfg_12, "engine": "mojo"})
     resp_py = client.post("/api/simulate", json={"config": cfg_12, "engine": "python"})
@@ -428,47 +474,38 @@ def test_failed_12m2_run_mixed_sweep_and_completed_8m2_scaling_run(
     _assert_no_nan_or_inf_text(resp_mj.text)
     _assert_no_nan_or_inf_text(resp_py.text)
 
-    mj = resp_mj.json()
-    py = resp_py.json()
-
-    for label, d in (("mojo", mj), ("python", py)):
+    for label, d in (("mojo", resp_mj.json()), ("python", resp_py.json())):
         assert d["run_completed"] is False, label
+        assert d["completed_duration_s"] is None, label
+        assert d["last_valid_step_index"] == 600, label
+        assert d["last_valid_time_s"] == pytest.approx(600.0 * 60.0)
+        assert d["last_valid_time_hours"] == pytest.approx(10.0)
         assert d["first_failed_step_index"] == 601, label
+        assert d["first_failed_time_s"] == pytest.approx(601.0 * 60.0)
         assert d["first_failed_time_hours"] == pytest.approx(10.0 + 1.0 / 60.0, abs=1.0e-4)
-        assert d["last_valid_step_index"] == 600
-        assert d["completed_duration_s"] == pytest.approx(600.0 * 60.0)
 
         kpis = d["kpis"]
         assert kpis["solver_status_code"] == int(SolverStatusCode.INFEASIBLE_OR_NONCONVERGED)
         assert kpis["solver_status_label"] == "INFEASIBLE_OR_NONCONVERGED"
         assert kpis["is_partial"] is True
-        assert kpis["yield_liters"] > 0.0
-        assert kpis["yield_liters_day"] is None
-        assert kpis["specific_yield_l_m2_day"] is None
-        assert kpis["specific_thermal_energy_kwh_m3"] is None
-        assert kpis["audit_passed"] is None
         assert kpis["near_scaling_threshold"] is False
+        for fld in _WITHHELD_KPI_FIELDS:
+            assert kpis[fld] is None, f"{label} kpis[{fld}] must be None"
 
         wf = d["stage_waterfall"]
         assert wf["is_partial"] is True
         assert wf["k_peak"] <= d["last_valid_step_index"]
-        assert all(st["yield_liters_day"] is None for st in wf["stages"])
+        for st in wf["stages"]:
+            assert st["m_distillate_kg"] is None
+            assert st["yield_liters"] is None
+            assert st["yield_liters_day"] is None
 
         ee = d["energy_exergy"]
         assert ee["is_partial"] is True
         assert ee["energy_balance_closed"] is False
-
-    # Partial incident & optical loss energy must match partial horizon (not ~290.54 MJ!)
-    assert mj["energy_exergy"]["e_ap_inc_j"] == pytest.approx(
-        py["energy_exergy"]["e_ap_inc_j"], rel=2.0e-3
-    )
-    assert mj["energy_exergy"]["e_loss_opt_j"] == pytest.approx(
-        py["energy_exergy"]["e_loss_opt_j"], rel=2.0e-2
-    )
-    assert mj["energy_exergy"]["e_loss_opt_j"] < 40.0e6
-    assert mj["energy_exergy"]["exergy_loss_1_available"] is False
-    assert mj["energy_exergy"]["exergy_loss_1_j"] is None
-    assert mj["energy_exergy"]["exergy_unalloc_j"] is None
+        assert ee["exergy_loss_1_available"] is False
+        for fld in _WITHHELD_ENERGY_EXERGY_FIELDS:
+            assert ee[fld] is None, f"{label} energy_exergy[{fld}] must be None"
 
     # 2. Mixed 2x2 sweep N=[2, 6], C=[1, 5] at 12.00 m^2: only (6, 5) fails -> None masked
     sw_resp = client.post(
@@ -510,12 +547,175 @@ def test_failed_12m2_run_mixed_sweep_and_completed_8m2_scaling_run(
     assert resp_8.status_code == 200
     d8 = resp_8.json()
     assert d8["run_completed"] is True
+    assert d8["completed_duration_s"] == pytest.approx(86400.0)
     assert d8["kpis"]["solver_status_code"] == int(SolverStatusCode.OK)
     assert d8["kpis"]["run_wide_min_scaling_margin_k"] == pytest.approx(-3.44, abs=0.05)
     assert d8["kpis"]["scaling_status"] == "CRITICAL_GYPSUM_SCALE"
     assert d8["kpis"]["yield_liters_day"] is not None
     assert d8["kpis"]["yield_liters_day"] > 0.0
     assert d8["kpis"]["audit_passed"] is True
+
+
+@pytest.mark.parametrize("engine", ["mojo", "python"])
+def test_failed_runs_withhold_partial_totals_and_match_prefix_samples(
+    client: TestClient,
+    engine: str,
+) -> None:
+    """Astra PR #4 re-review: failed runs withhold partial integrals & match saved prefixes."""
+    sd_base = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    # 1. All 4 failed diurnal / coarse runs from Astra's audit table
+    astra_failed_cases: tuple[tuple[float, float, float], ...] = (
+        (12.0, 5.0, 60.0),
+        (12.0, 8.0, 60.0),
+        (25.0, 5.0, 60.0),
+        (20.0, 5.0, 3600.0),
+    )
+    for a_ap, conc, dt_s in astra_failed_cases:
+        cfg = {**sd_base, "aperture_area_m2": a_ap, "concentration_ratio": conc}
+        resp_fail = client.post(
+            "/api/simulate",
+            json={"config": cfg, "engine": engine, "dt_s": dt_s},
+        )
+        assert resp_fail.status_code == 200
+        _assert_no_nan_or_inf_text(resp_fail.text)
+        failed = resp_fail.json()
+
+        assert failed["run_completed"] is False
+        assert failed["completed_duration_s"] is None
+        last_idx = failed["last_valid_step_index"]
+        fail_idx = failed["first_failed_step_index"]
+        assert last_idx is not None
+        assert fail_idx == last_idx + 1
+        assert failed["last_valid_time_s"] < failed["first_failed_time_s"]
+        assert failed["last_valid_time_hours"] == pytest.approx(
+            failed["last_valid_time_s"] / 3600.0
+        )
+
+        # Withheld KPIs, energy/exergy, and per-stage totals
+        for fld in _WITHHELD_KPI_FIELDS:
+            assert failed["kpis"][fld] is None, f"{engine} ({a_ap},{conc},{dt_s}) kpis.{fld}"
+        for fld in _WITHHELD_ENERGY_EXERGY_FIELDS:
+            assert failed["energy_exergy"][fld] is None, (
+                f"{engine} ({a_ap},{conc},{dt_s}) energy_exergy.{fld}"
+            )
+        for st in failed["stage_waterfall"]["stages"]:
+            assert st["m_distillate_kg"] is None
+            assert st["yield_liters"] is None
+            assert st["yield_liters_day"] is None
+
+        # Independent prefix simulation stopping strictly at last_valid_time_s
+        resp_prefix = client.post(
+            "/api/simulate",
+            json={
+                "config": cfg,
+                "engine": engine,
+                "dt_s": dt_s,
+                "duration_s": failed["last_valid_time_s"],
+            },
+        )
+        assert resp_prefix.status_code == 200
+        prefix = resp_prefix.json()
+        assert prefix["run_completed"] is True
+        assert prefix["completed_duration_s"] == pytest.approx(failed["last_valid_time_s"])
+
+        # Forcing channels match on 0..last_idx
+        for ch in ("time_s", "time_hours", "dni_w_m2", "dhi_w_m2", "solar_zenith_deg"):
+            np.testing.assert_allclose(
+                failed["diurnal"][ch][: last_idx + 1],
+                prefix["diurnal"][ch],
+                rtol=1.0e-12,
+                atol=1.0e-12,
+                err_msg=f"{engine} {ch}",
+            )
+
+        # Simulated channels match on 0..last_idx and are all None on fail_idx..end
+        for ch in _MASKED_DIURNAL_CHANNELS:
+            valid_slice = failed["diurnal"][ch][: last_idx + 1]
+            masked_slice = failed["diurnal"][ch][fail_idx:]
+            assert all(v is not None for v in valid_slice), f"{engine} {ch} valid slice"
+            assert all(v is None for v in masked_slice), f"{engine} {ch} post-fail slice"
+            np.testing.assert_allclose(
+                valid_slice,
+                prefix["diurnal"][ch],
+                rtol=1.0e-9,
+                atol=1.0e-9,
+                err_msg=f"{engine} ({a_ap},{conc},{dt_s}) {ch}",
+            )
+
+        # Sampled min margin matches prefix strictly over saved valid samples
+        assert failed["kpis"]["sampled_min_scaling_margin_k"] == pytest.approx(
+            prefix["kpis"]["sampled_min_scaling_margin_k"], rel=1.0e-9, abs=1.0e-9
+        )
+
+        # Stage waterfall snapshot temperatures & fluxes at k_peak match prefix exactly
+        fwf, pwf = failed["stage_waterfall"], prefix["stage_waterfall"]
+        assert fwf["k_peak"] == pwf["k_peak"]
+        assert fwf["t_peak_s"] == pytest.approx(pwf["t_peak_s"], abs=1.0e-9)
+        assert fwf["q_hull_peak_w"] == pytest.approx(pwf["q_hull_peak_w"], rel=1.0e-9, abs=1.0e-9)
+        for fs, ps in zip(fwf["stages"], pwf["stages"], strict=True):
+            for fld in (
+                "t_k_peak",
+                "t_c_peak",
+                "t_v_k_peak",
+                "bpe_peak_k",
+                "salinity_peak_kg_kg",
+                "t_crit_peak_c",
+                "q_wall_in_peak_w",
+                "q_condense_out_peak_w",
+                "peak_wall_heat_flux_w_m2",
+                "peak_condense_out_heat_flux_w_m2",
+                "equiv_area_at_10kw_m2",
+            ):
+                assert fs[fld] == pytest.approx(ps[fld], rel=1.0e-9, abs=1.0e-9), fld
+
+    # 2. Astra 2-sample first-interval failure: 12 m^2, time_s=[0, 3600], dni=[950, 950]
+    cfg_12 = {**sd_base, "aperture_area_m2": 12.0}
+    resp_first = client.post(
+        "/api/simulate",
+        json={
+            "config": cfg_12,
+            "engine": engine,
+            "forcing": {
+                "time_s": [0.0, 3600.0],
+                "dni_w_m2": [950.0, 950.0],
+                "dhi_w_m2": [0.0, 0.0],
+                "solar_zenith_rad": [0.0, 0.0],
+            },
+        },
+    )
+    assert resp_first.status_code == 200
+    _assert_no_nan_or_inf_text(resp_first.text)
+    d1 = resp_first.json()
+
+    assert d1["run_completed"] is False
+    assert d1["completed_duration_s"] is None
+    assert d1["last_valid_step_index"] == 0
+    assert d1["last_valid_time_s"] == pytest.approx(0.0)
+    assert d1["last_valid_time_hours"] == pytest.approx(0.0)
+    assert d1["first_failed_step_index"] == 1
+    assert d1["first_failed_time_s"] == pytest.approx(3600.0)
+    assert d1["first_failed_time_hours"] == pytest.approx(1.0)
+
+    assert d1["kpis"]["yield_liters"] is None
+    assert d1["energy_exergy"]["e_ap_inc_j"] is None
+    assert d1["energy_exergy"]["q_solar_total_j"] is None
+    assert d1["energy_exergy"]["e_loss_opt_j"] is None
+
+    # Diurnal simulated channels: valid initial sample at k=0, masked None at k=1
+    assert d1["diurnal"]["t_1_c"][0] == pytest.approx(20.0, abs=1.0e-9)
+    assert d1["diurnal"]["t_1_c"][1] is None
+    for ch in _MASKED_DIURNAL_CHANNELS:
+        assert d1["diurnal"][ch][0] is not None
+        assert d1["diurnal"][ch][1] is None
+
+    # Tab 2 snapshot strictly reflects k_peak == 0 (20 C, zero flux; no contamination from k=1)
+    wf1 = d1["stage_waterfall"]
+    assert wf1["k_peak"] == 0
+    assert wf1["t_peak_s"] == pytest.approx(0.0)
+    assert wf1["q_hull_peak_w"] == pytest.approx(0.0, abs=1.0e-12)
+    assert wf1["stages"][0]["t_c_peak"] == pytest.approx(20.0, abs=1.0e-9)
+    assert all(st["m_distillate_kg"] is None for st in wf1["stages"])
 
 
 # ===========================================================================

@@ -23,12 +23,17 @@ function stageStatusPill(status: ScalingStatus): string {
 export function CascadeTab({ simulation }: CascadeTabProps) {
   const { stage_waterfall: wf, kpis } = simulation;
   const stages = wf.stages;
-  const peakTimeStr = formatHoursHHMM(wf.t_peak_hours);
+  const peakTimeStr = wf.t_peak_hours !== null ? formatHoursHHMM(wf.t_peak_hours) : "none";
   const isPartial = !simulation.run_completed || wf.is_partial;
   const isNon24hComplete = simulation.run_completed && !simulation.is_standard_24h;
-  const failHHMM = formatHoursHHMM(
-    simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
-  );
+  const validHHMM =
+    simulation.last_valid_time_hours !== null
+      ? formatHoursHHMM(simulation.last_valid_time_hours)
+      : "none";
+  const failHHMM =
+    simulation.first_failed_time_hours !== null
+      ? formatHoursHHMM(simulation.first_failed_time_hours)
+      : "--:--";
 
   const stageLabels = useMemo(
     () => stages.map((s) => `S${s.stage_index}`),
@@ -36,11 +41,8 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
   );
 
   const barValues = useMemo(
-    () =>
-      stages.map((s) =>
-        isPartial ? s.yield_liters : (s.yield_liters_day ?? s.yield_liters),
-      ),
-    [stages, isPartial],
+    () => stages.map((s) => s.yield_liters_day ?? s.yield_liters ?? 0),
+    [stages],
   );
 
   const maxStageBar = useMemo(
@@ -111,22 +113,17 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
     () => [
       {
         type: "bar",
-        name: isPartial ? "Partial Stage Volume (L)" : "Stage Yield (L/day)",
+        name: "Stage Yield (L/day)",
         x: stageLabels,
         y: barValues,
         marker: {
-          color: stages.map((s) => {
-            if (isPartial) {
-              return s.stage_scaling_status === "CRITICAL_GYPSUM_SCALE"
-                ? "#e11d48"
-                : "#64748b";
-            }
-            return s.stage_scaling_status === "CRITICAL_GYPSUM_SCALE"
+          color: stages.map((s) =>
+            s.stage_scaling_status === "CRITICAL_GYPSUM_SCALE"
               ? "#f43f5e"
               : s.stage_scaling_status === "WARNING"
                 ? "#f59e0b"
-                : "#22d3ee";
-          }),
+                : "#22d3ee",
+          ),
         },
         text: barValues.map((v) => `${v.toFixed(2)} L`),
         textposition: "outside",
@@ -134,7 +131,7 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         textfont: { size: 10, color: "#cbd5e1" },
       },
     ],
-    [stageLabels, stages, barValues, isPartial],
+    [stageLabels, stages, barValues],
   );
 
   const yieldLayout = useMemo<PlotLayout>(
@@ -142,13 +139,13 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
       margin: { t: 18, r: 16, b: 28, l: 48 },
       xaxis: { gridcolor: "rgba(148,163,184,0.12)" },
       yaxis: {
-        title: { text: isPartial ? "L (partial)" : "L / day", font: { size: 10 } },
+        title: { text: "L / day", font: { size: 10 } },
         range: [0, Math.max(0.5, maxStageBar * 1.24)],
         gridcolor: "rgba(148,163,184,0.12)",
       },
       showlegend: false,
     }),
-    [maxStageBar, isPartial],
+    [maxStageBar],
   );
 
   return (
@@ -160,8 +157,11 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         >
           <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300 mt-0.5" aria-hidden="true" />
           <span>
-            <strong>Partial Pre-Failure Snapshot (halted at {failHHMM})</strong> — full-day stage
-            yields suppressed; volumes shown below reflect only accepted steps before failure.
+            <strong>
+              Saved Valid-Sample Snapshot (t = {peakTimeStr}; solver later failed between{" "}
+              {validHHMM} and {failHHMM})
+            </strong>{" "}
+            — cumulative stage volumes withheld.
           </span>
         </div>
       )}
@@ -169,7 +169,7 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/30 bg-cyan-950/25 px-3 py-1.5 text-xs">
         <span className="font-semibold text-cyan-100">
           {isPartial
-            ? `Partial Pre-Failure Peak Snapshot (t = ${peakTimeStr})`
+            ? `Saved Valid-Sample Snapshot (t = ${peakTimeStr})`
             : `Peak-Production Snapshot (t = ${peakTimeStr})`}
         </span>
         <span className="font-mono-num text-[11px] text-slate-300">
@@ -181,8 +181,8 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
 
       <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
         <h3 className="text-xs font-semibold text-slate-200 mb-1">
-          {isPartial ? "Pre-Failure Snapshot" : "Peak-Production Snapshot"} (t = {peakTimeStr}):
-          Stage Temps &amp; Parasitic BPE
+          {isPartial ? "Saved Valid-Sample Snapshot" : "Peak-Production Snapshot"} (t = {peakTimeStr}
+          ): Stage Temps &amp; Parasitic BPE
         </h3>
         <PlotlyChart
           data={tempBpeData}
@@ -192,21 +192,41 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
         />
       </div>
 
-      <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
-        <h3 className="text-xs font-semibold text-slate-200 mb-1">
-          {isPartial
-            ? `Partial Pre-Failure Freshwater Volume per Stage before ${failHHMM} (L)`
-            : isNon24hComplete
+      {isPartial ? (
+        <div
+          role="status"
+          className="rounded-lg border border-rose-500/50 bg-rose-950/30 p-3 text-xs text-rose-100 space-y-1"
+        >
+          <div className="font-semibold text-rose-200 flex items-center gap-1.5">
+            <ShieldAlert className="h-4 w-4 text-rose-300" aria-hidden="true" />
+            <span>Per-Stage Cumulative Distillate Totals Withheld (Status −1)</span>
+          </div>
+          <p className="text-[11px] text-rose-200/90 leading-snug">
+            Cumulative per-stage distillate totals (
+            <span className="font-mono-num">m_distillate_kg</span>,{" "}
+            <span className="font-mono-num">yield_liters</span>,{" "}
+            <span className="font-mono-num">yield_liters_day</span>) are withheld on{" "}
+            <strong>Status −1</strong> runs because internal{" "}
+            <span className="font-mono-num">RK45</span> substeps halted between{" "}
+            <span className="font-mono-num">{validHHMM}</span> and{" "}
+            <span className="font-mono-num">{failHHMM}</span> without a shared grid-sample cutoff.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
+          <h3 className="text-xs font-semibold text-slate-200 mb-1">
+            {isNon24hComplete
               ? `Normalized Daily Yield per Stage (${(simulation.horizon_duration_s / 3600).toFixed(1)}h run, L/day)`
               : "24-Hr Cumulative Freshwater Yield per Stage (L/day)"}
-        </h3>
-        <PlotlyChart
-          data={yieldData}
-          layout={yieldLayout}
-          height={175}
-          ariaLabel="Per-stage freshwater distillate output bar chart"
-        />
-      </div>
+          </h3>
+          <PlotlyChart
+            data={yieldData}
+            layout={yieldLayout}
+            height={175}
+            ariaLabel="Per-stage freshwater distillate output bar chart"
+          />
+        </div>
+      )}
 
       {/* Semantic Engineering Table */}
       <div className="overflow-x-auto rounded-lg border border-slate-800/90 bg-slate-950/70">
@@ -214,7 +234,7 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
           <caption className="border-b border-slate-800/80 bg-slate-900/60 px-3 py-1.5 text-left text-xs font-semibold text-slate-200">
             Stage Cascade Telemetry —{" "}
             {isPartial
-              ? `Partial Pre-Failure Snapshot (t = ${peakTimeStr}, halted at ${failHHMM})`
+              ? `Saved Valid-Sample Snapshot (t = ${peakTimeStr}; failed in (${validHHMM}, ${failHHMM}])`
               : `Peak-Production Snapshot (t = ${peakTimeStr})`}
           </caption>
           <thead>
@@ -225,10 +245,10 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
               <th scope="col" className="px-2 py-2 text-right">BPE (K)</th>
               <th scope="col" className="px-2 py-2 text-right">Salinity (g/kg)</th>
               <th scope="col" className="px-2 py-2 text-right">
-                {isPartial ? "Pre-Fail Margin" : "Run-Wide Margin"}
+                {isPartial ? "Pre-Halt Margin" : "Run-Wide Margin"}
               </th>
               <th scope="col" className="px-2 py-2 text-right">
-                {isPartial ? "Partial Volume (L)" : isNon24hComplete ? "Rate (Interval)" : "24-Hr Yield"}
+                {isPartial ? "Stage Yield" : isNon24hComplete ? "Rate (Interval)" : "24-Hr Yield"}
               </th>
               <th scope="col" className="px-2 py-2 text-right">Peak Flux (kW/m²)</th>
               <th scope="col" className="px-2.5 py-2 text-right">A_eq @10 kW/m²</th>
@@ -277,10 +297,8 @@ export function CascadeTab({ simulation }: CascadeTabProps) {
                     </span>
                   </td>
                   <td className="px-2 py-1.5 text-right whitespace-nowrap">
-                    {isPartial || st.yield_liters_day === null ? (
-                      <span className="text-rose-200">
-                        {formatFixed(st.yield_liters, 2)} L (partial)
-                      </span>
+                    {isPartial || st.yield_liters === null || st.yield_liters_day === null ? (
+                      <span className="text-rose-300 font-semibold">Withheld</span>
                     ) : isNon24hComplete ? (
                       <span className="text-cyan-200">
                         {formatFixed(st.yield_liters_day, 2)} L/d{" "}

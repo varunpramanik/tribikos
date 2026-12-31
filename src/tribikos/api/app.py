@@ -485,6 +485,16 @@ def _compute_mojo_exergy_loss_1_j(
     return True, float(np.trapezoid(fine_res.q_loss_1_w * carnot_fine, fine_forcing.time_s))
 
 
+def _mask_after_failure(
+    values: list[float],
+    first_failed_step_index: int | None,
+) -> list[float | None]:
+    """Mask simulated series entries at ``k >= first_failed_step_index`` to ``None``."""
+    if first_failed_step_index is None:
+        return list(values)
+    return [v if k < first_failed_step_index else None for k, v in enumerate(values)]
+
+
 def _build_simulate_response(
     *,
     engine: EngineName,
@@ -502,7 +512,7 @@ def _build_simulate_response(
     summary = result.summary
     stage_profiles = result.stage_profiles
 
-    # --- Modeled horizon & completion metadata ---
+    # --- Modeled horizon & explicit grid-sample boundary metadata ---
     horizon_duration_s = float(forcing.time_s[-1] - forcing.time_s[0])
     is_standard_24h = bool(abs(horizon_duration_s - 86400.0) <= 1.0e-3)
     day_scale = 86400.0 / horizon_duration_s
@@ -512,48 +522,37 @@ def _build_simulate_response(
         summary.solver_status_code is not SolverStatusCode.INFEASIBLE_OR_NONCONVERGED
     )
     if run_completed:
+        last_valid_step_index: int | None = len(step_status_int) - 1
+        last_t = float(forcing.time_s[last_valid_step_index])
+        last_valid_time_s: float | None = last_t
+        last_valid_time_hours: float | None = last_t / 3600.0
         first_failed_step_index: int | None = None
         first_failed_time_s: float | None = None
         first_failed_time_hours: float | None = None
-        last_valid_step_index: int | None = len(step_status_int) - 1
-        completed_duration_s = horizon_duration_s
+        completed_duration_s: float | None = horizon_duration_s
     else:
         k_fail = next((k for k, st in enumerate(step_status_int) if st == -1), 0)
         first_failed_step_index = k_fail
         first_failed_time_s = float(forcing.time_s[k_fail])
         first_failed_time_hours = first_failed_time_s / 3600.0
         last_valid_step_index = (k_fail - 1) if k_fail > 0 else None
-        completed_duration_s = (
-            float(forcing.time_s[last_valid_step_index] - forcing.time_s[0])
-            if last_valid_step_index is not None
-            else 0.0
-        )
+        if last_valid_step_index is not None:
+            last_t = float(forcing.time_s[last_valid_step_index])
+            last_valid_time_s = last_t
+            last_valid_time_hours = last_t / 3600.0
+        else:
+            last_valid_time_s = None
+            last_valid_time_hours = None
+        completed_duration_s = None
 
-    # --- Zone 1: KPIs (single-boundary SI -> display conversion) ---
-    m_d_kg = summary.m_distillate_total_kg
-    yield_liters = _kg_to_liters(m_d_kg)
-    spec_yield_l_m2 = yield_liters / config.aperture_area_m2
-    if run_completed:
-        yield_l_day: float | None = yield_liters * day_scale
-        spec_yield_l_m2_day: float | None = spec_yield_l_m2 * day_scale
-        spec_thermal_kwh_m3: float | None = (
-            (summary.q_solar_total_j / 3.6e6) / (m_d_kg / RHO_DISTILLATE_REF_KG_M3)
-            if m_d_kg > 1.0e-9
-            else None
-        )
-        audit_passed: bool | None = bool(
-            summary.residual_water_mass < 1.0e-6
-            and summary.residual_salt_mass < 1.0e-6
-            and summary.residual_energy < 1.0e-5
+    # --- Zone 1: KPIs (withhold all cumulative totals/rates/residuals on status == -1) ---
+    run_wide_margin = summary.min_scaling_margin_k
+    if last_valid_step_index is not None:
+        sampled_margin: float | None = float(
+            np.min(result.min_scaling_margin_k[: last_valid_step_index + 1])
         )
     else:
-        yield_l_day = None
-        spec_yield_l_m2_day = None
-        spec_thermal_kwh_m3 = None
-        audit_passed = None
-
-    run_wide_margin = summary.min_scaling_margin_k
-    sampled_margin = float(np.min(result.min_scaling_margin_k))
+        sampled_margin = None
     scaling_status = classify_scaling_margin(run_wide_margin)
     limiting_stage_index = min(
         stage_profiles,
@@ -568,39 +567,83 @@ def _build_simulate_response(
         and (abs(run_wide_margin) <= 0.15 or abs(run_wide_margin - 3.0) <= 0.15)
     )
 
-    kpis = SimulationKPIs(
-        is_partial=not run_completed,
-        audit_passed=audit_passed,
-        m_distillate_total_kg=m_d_kg,
-        gor=summary.gor,
-        t_k_1_peak=summary.t_k_1_peak,
-        s_max_kg_kg=summary.s_max_kg_kg,
-        q_solar_total_j=summary.q_solar_total_j,
-        q_loss_1_total_j=summary.q_loss_1_total_j,
-        q_hull_total_j=summary.q_hull_total_j,
-        exergy_thermal_in_total_j=summary.exergy_thermal_in_total_j,
-        residual_water_mass=summary.residual_water_mass,
-        residual_salt_mass=summary.residual_salt_mass,
-        residual_energy=summary.residual_energy,
-        solver_status_code=int(summary.solver_status_code),
-        solver_status_label=_status_label(summary.solver_status_code),
-        ffi_abi_version_echo=summary.ffi_abi_version_echo,
-        yield_liters=yield_liters,
-        specific_yield_l_m2=spec_yield_l_m2,
-        yield_liters_day=yield_l_day,
-        specific_yield_l_m2_day=spec_yield_l_m2_day,
-        specific_thermal_energy_kwh_m3=spec_thermal_kwh_m3,
-        t_1_peak_c=summary.t_k_1_peak - T_REF_K,
-        s_max_g_kg=summary.s_max_kg_kg * 1000.0,
-        scaling_status=scaling_status,
-        run_wide_min_scaling_margin_k=run_wide_margin,
-        sampled_min_scaling_margin_k=sampled_margin,
-        limiting_stage_index=limiting_stage_index,
-        alkaline_scale_advisory=alkaline_advisory,
-        near_scaling_threshold=near_scaling_threshold,
-    )
+    if run_completed:
+        m_d_kg_val = summary.m_distillate_total_kg
+        yield_l_val = _kg_to_liters(m_d_kg_val)
+        spec_l_m2_val = yield_l_val / config.aperture_area_m2
+        kpis = SimulationKPIs(
+            is_partial=False,
+            audit_passed=bool(
+                summary.residual_water_mass < 1.0e-6
+                and summary.residual_salt_mass < 1.0e-6
+                and summary.residual_energy < 1.0e-5
+            ),
+            m_distillate_total_kg=m_d_kg_val,
+            gor=summary.gor,
+            t_k_1_peak=summary.t_k_1_peak,
+            s_max_kg_kg=summary.s_max_kg_kg,
+            q_solar_total_j=summary.q_solar_total_j,
+            q_loss_1_total_j=summary.q_loss_1_total_j,
+            q_hull_total_j=summary.q_hull_total_j,
+            exergy_thermal_in_total_j=summary.exergy_thermal_in_total_j,
+            residual_water_mass=summary.residual_water_mass,
+            residual_salt_mass=summary.residual_salt_mass,
+            residual_energy=summary.residual_energy,
+            solver_status_code=int(summary.solver_status_code),
+            solver_status_label=_status_label(summary.solver_status_code),
+            ffi_abi_version_echo=summary.ffi_abi_version_echo,
+            yield_liters=yield_l_val,
+            specific_yield_l_m2=spec_l_m2_val,
+            yield_liters_day=yield_l_val * day_scale,
+            specific_yield_l_m2_day=spec_l_m2_val * day_scale,
+            specific_thermal_energy_kwh_m3=(
+                (summary.q_solar_total_j / 3.6e6) / (m_d_kg_val / RHO_DISTILLATE_REF_KG_M3)
+                if m_d_kg_val > 1.0e-9
+                else None
+            ),
+            t_1_peak_c=summary.t_k_1_peak - T_REF_K,
+            s_max_g_kg=summary.s_max_kg_kg * 1000.0,
+            scaling_status=scaling_status,
+            run_wide_min_scaling_margin_k=run_wide_margin,
+            sampled_min_scaling_margin_k=sampled_margin,
+            limiting_stage_index=limiting_stage_index,
+            alkaline_scale_advisory=alkaline_advisory,
+            near_scaling_threshold=near_scaling_threshold,
+        )
+    else:
+        kpis = SimulationKPIs(
+            is_partial=True,
+            audit_passed=None,
+            m_distillate_total_kg=None,
+            gor=None,
+            t_k_1_peak=summary.t_k_1_peak,
+            s_max_kg_kg=summary.s_max_kg_kg,
+            q_solar_total_j=None,
+            q_loss_1_total_j=None,
+            q_hull_total_j=None,
+            exergy_thermal_in_total_j=None,
+            residual_water_mass=None,
+            residual_salt_mass=None,
+            residual_energy=None,
+            solver_status_code=int(summary.solver_status_code),
+            solver_status_label=_status_label(summary.solver_status_code),
+            ffi_abi_version_echo=summary.ffi_abi_version_echo,
+            yield_liters=None,
+            specific_yield_l_m2=None,
+            yield_liters_day=None,
+            specific_yield_l_m2_day=None,
+            specific_thermal_energy_kwh_m3=None,
+            t_1_peak_c=summary.t_k_1_peak - T_REF_K,
+            s_max_g_kg=summary.s_max_kg_kg * 1000.0,
+            scaling_status=scaling_status,
+            run_wide_min_scaling_margin_k=run_wide_margin,
+            sampled_min_scaling_margin_k=sampled_margin,
+            limiting_stage_index=limiting_stage_index,
+            alkaline_scale_advisory=alkaline_advisory,
+            near_scaling_threshold=False,
+        )
 
-    # --- Tab 1: Diurnal Dynamics ---
+    # --- Tab 1: Diurnal Dynamics (mask post-failure simulated channels to None) ---
     t_crit_hemi_series = [
         t_crit_hemihydrate_c(concentration_factor(float(s_val)))
         for s_val in result.s_1_kg_kg
@@ -614,122 +657,175 @@ def _build_simulate_response(
         dni_w_m2=forcing.dni_w_m2.tolist(),
         dhi_w_m2=forcing.dhi_w_m2.tolist(),
         solar_zenith_deg=np.degrees(forcing.solar_zenith_rad).tolist(),
-        t_1_c=(result.t_k_1 - T_REF_K).tolist(),
-        t_crit_stage1_hemi_c=t_crit_hemi_series,
+        t_1_c=_mask_after_failure((result.t_k_1 - T_REF_K).tolist(), first_failed_step_index),
+        t_crit_stage1_hemi_c=_mask_after_failure(t_crit_hemi_series, first_failed_step_index),
         t_crit_alkaline_c=T_CRIT_ALKALINE_K - T_REF_K,
-        s_1_g_kg=(result.s_1_kg_kg * 1000.0).tolist(),
-        distillate_rate_l_hr=distillate_rate_l_hr.tolist(),
-        q_solar_w=result.q_solar_w.tolist(),
-        q_loss_1_w=result.q_loss_1_w.tolist(),
-        q_hull_w=result.q_hull_w.tolist(),
-        sampled_min_scaling_margin_k_series=result.min_scaling_margin_k.tolist(),
+        s_1_g_kg=_mask_after_failure(
+            (result.s_1_kg_kg * 1000.0).tolist(), first_failed_step_index
+        ),
+        distillate_rate_l_hr=_mask_after_failure(
+            distillate_rate_l_hr.tolist(), first_failed_step_index
+        ),
+        q_solar_w=_mask_after_failure(result.q_solar_w.tolist(), first_failed_step_index),
+        q_loss_1_w=_mask_after_failure(result.q_loss_1_w.tolist(), first_failed_step_index),
+        q_hull_w=_mask_after_failure(result.q_hull_w.tolist(), first_failed_step_index),
+        sampled_min_scaling_margin_k_series=_mask_after_failure(
+            result.min_scaling_margin_k.tolist(), first_failed_step_index
+        ),
         step_status_code=step_status_int,
     )
 
     # --- Tab 2: Peak-Production Snapshot Stage Cascade Waterfall ---
-    # Restrict argmax strictly to valid steps when status == -1 so Tab 2 never
-    # snapshots a post-failure flatlined index.
-    valid_end = (
-        len(step_status_int)
-        if run_completed
-        else ((last_valid_step_index + 1) if last_valid_step_index is not None else 1)
-    )
-    m_dot_valid = result.m_dot_distillate_total_kg_s[:valid_end]
-    if float(np.max(m_dot_valid)) > 0.0:
-        k_peak = int(np.argmax(m_dot_valid))
+    # Populate ALL snapshot temperatures/BPE/salinity/fluxes directly from peak_cas
+    # at a single valid saved sample k_peak, withholding per-stage totals on status == -1.
+    if not run_completed and last_valid_step_index is None:
+        stage_waterfall = StageCascadeWaterfall(
+            is_partial=True,
+            k_peak=None,
+            t_peak_s=None,
+            t_peak_hours=None,
+            a_wall_m2=config.a_wall_m2,
+            a_hull_m2=config.a_hull_m2,
+            u_wall_w_m2_k=config.u_wall_w_m2_k,
+            u_hull_eff_w_m2_k=u_hull_eff,
+            q_hull_peak_w=None,
+            reference_heat_flux_w_m2=_REFERENCE_HEAT_FLUX_W_M2,
+            stages=[],
+        )
     else:
-        k_peak = int(np.argmax(result.t_k_1[:valid_end]))
-    t_peak_s = float(forcing.time_s[k_peak])
-    t_peak_hours = t_peak_s / 3600.0
-
-    # Single <0.05 ms cascade snapshot evaluation for exact peak wall/hull thermal fluxes
-    peak_cas = solve_med_cascade(
-        t_k_1=float(result.t_k_1[k_peak]),
-        s_1=float(result.s_1_kg_kg[k_peak]),
-        n_stages=config.n_stages,
-        u_wall_w_m2_k=config.u_wall_w_m2_k,
-        a_wall_m2=config.a_wall_m2,
-        u_hull_w_m2_k=u_hull_eff,
-        a_hull_m2=config.a_hull_m2,
-        t_sea_k=config.t_sea_k,
-        s_sea=config.s_sea_kg_kg,
-        recovery_ratio=config.recovery_ratio,
-    )
-
-    n_stages = config.n_stages
-    waterfall_items: list[StageWaterfallItem] = []
-    for idx, profile in enumerate(stage_profiles):
-        is_last = idx == n_stages - 1
-        q_wall_in = 0.0 if idx == 0 else float(peak_cas.q_wall_stages_w[idx])
-        q_cond_out = (
-            float(peak_cas.q_hull_w)
-            if is_last
-            else float(peak_cas.q_wall_stages_w[idx + 1])
+        valid_end = (
+            len(step_status_int)
+            if run_completed
+            else (last_valid_step_index + 1 if last_valid_step_index is not None else 1)
         )
-        prescribed_area = config.a_hull_m2 if is_last else config.a_wall_m2
-        peak_wall_flux = (q_wall_in / config.a_wall_m2) if idx > 0 else 0.0
-        peak_cond_out_flux = q_cond_out / prescribed_area
-        equiv_area_10kw = q_cond_out / _REFERENCE_HEAT_FLUX_W_M2
+        m_dot_valid = result.m_dot_distillate_total_kg_s[:valid_end]
+        if float(np.max(m_dot_valid)) > 0.0:
+            k_peak = int(np.argmax(m_dot_valid))
+        else:
+            k_peak = int(np.argmax(result.t_k_1[:valid_end]))
+        t_peak_s = float(forcing.time_s[k_peak])
+        t_peak_hours = t_peak_s / 3600.0
 
-        snap_scaling = evaluate_stage_scaling(
-            profile.t_k_peak,
-            profile.salinity_peak_kg_kg,
-            is_volumetric_stage1=(idx == 0),
+        # Single <0.05 ms cascade snapshot evaluation at t_peak_s
+        peak_cas = solve_med_cascade(
+            t_k_1=float(result.t_k_1[k_peak]),
+            s_1=float(result.s_1_kg_kg[k_peak]),
+            n_stages=config.n_stages,
+            u_wall_w_m2_k=config.u_wall_w_m2_k,
+            a_wall_m2=config.a_wall_m2,
+            u_hull_w_m2_k=u_hull_eff,
+            a_hull_m2=config.a_hull_m2,
+            t_sea_k=config.t_sea_k,
+            s_sea=config.s_sea_kg_kg,
+            recovery_ratio=config.recovery_ratio,
         )
-        stage_yield_l = _kg_to_liters(profile.m_distillate_kg)
-        stage_yield_l_day: float | None = (
-            stage_yield_l * day_scale if run_completed else None
-        )
-        waterfall_items.append(
-            StageWaterfallItem(
-                stage_index=profile.stage_index,
-                t_k_peak=profile.t_k_peak,
-                t_c_peak=profile.t_k_peak - T_REF_K,
-                t_v_k_peak=profile.t_v_peak,
-                t_v_c_peak=profile.t_v_peak - T_REF_K,
-                bpe_peak_k=profile.bpe_peak_k,
-                salinity_peak_kg_kg=profile.salinity_peak_kg_kg,
-                salinity_peak_g_kg=profile.salinity_peak_kg_kg * 1000.0,
-                t_crit_peak_c=snap_scaling.t_crit_k - T_REF_K,
-                run_wide_min_scaling_margin_k=profile.min_scaling_margin_k,
-                stage_scaling_status=classify_scaling_margin(profile.min_scaling_margin_k),
-                alkaline_scale_advisory=bool(profile.t_k_peak > T_CRIT_ALKALINE_K),
-                m_distillate_kg=profile.m_distillate_kg,
-                yield_liters=stage_yield_l,
-                yield_liters_day=stage_yield_l_day,
-                q_wall_in_peak_w=q_wall_in,
-                q_condense_out_peak_w=q_cond_out,
-                prescribed_area_m2=prescribed_area,
-                condenser_surface="hull_condenser" if is_last else "interstage_wall",
-                peak_wall_heat_flux_w_m2=peak_wall_flux,
-                peak_condense_out_heat_flux_w_m2=peak_cond_out_flux,
-                equiv_area_at_10kw_m2=equiv_area_10kw,
+
+        n_stages = config.n_stages
+        waterfall_items: list[StageWaterfallItem] = []
+        for idx, profile in enumerate(stage_profiles):
+            is_last = idx == n_stages - 1
+            t_k_snap = float(peak_cas.t_k_stages[idx])
+            t_v_snap = float(peak_cas.t_v_stages[idx])
+            bpe_snap = float(peak_cas.bpe_stages_k[idx])
+            s_snap = float(peak_cas.s_stages_kg_kg[idx])
+
+            q_wall_in = 0.0 if idx == 0 else float(peak_cas.q_wall_stages_w[idx])
+            q_cond_out = (
+                float(peak_cas.q_hull_w)
+                if is_last
+                else float(peak_cas.q_wall_stages_w[idx + 1])
             )
-        )
+            prescribed_area = config.a_hull_m2 if is_last else config.a_wall_m2
+            peak_wall_flux = (q_wall_in / config.a_wall_m2) if idx > 0 else 0.0
+            peak_cond_out_flux = q_cond_out / prescribed_area
+            equiv_area_10kw = q_cond_out / _REFERENCE_HEAT_FLUX_W_M2
 
-    stage_waterfall = StageCascadeWaterfall(
-        is_partial=not run_completed,
-        k_peak=k_peak,
-        t_peak_s=t_peak_s,
-        t_peak_hours=t_peak_hours,
-        a_wall_m2=config.a_wall_m2,
-        a_hull_m2=config.a_hull_m2,
-        u_wall_w_m2_k=config.u_wall_w_m2_k,
-        u_hull_eff_w_m2_k=u_hull_eff,
-        q_hull_peak_w=float(peak_cas.q_hull_w),
-        reference_heat_flux_w_m2=_REFERENCE_HEAT_FLUX_W_M2,
-        stages=waterfall_items,
-    )
+            snap_scaling = evaluate_stage_scaling(
+                t_k_snap,
+                s_snap,
+                is_volumetric_stage1=(idx == 0),
+            )
+            if run_completed:
+                stage_md_kg: float | None = profile.m_distillate_kg
+                stage_yield_l_val = _kg_to_liters(profile.m_distillate_kg)
+                stage_yield_l: float | None = stage_yield_l_val
+                stage_yield_l_day: float | None = stage_yield_l_val * day_scale
+            else:
+                stage_md_kg = None
+                stage_yield_l = None
+                stage_yield_l_day = None
+
+            waterfall_items.append(
+                StageWaterfallItem(
+                    stage_index=profile.stage_index,
+                    t_k_peak=t_k_snap,
+                    t_c_peak=t_k_snap - T_REF_K,
+                    t_v_k_peak=t_v_snap,
+                    t_v_c_peak=t_v_snap - T_REF_K,
+                    bpe_peak_k=bpe_snap,
+                    salinity_peak_kg_kg=s_snap,
+                    salinity_peak_g_kg=s_snap * 1000.0,
+                    t_crit_peak_c=snap_scaling.t_crit_k - T_REF_K,
+                    run_wide_min_scaling_margin_k=profile.min_scaling_margin_k,
+                    stage_scaling_status=classify_scaling_margin(
+                        profile.min_scaling_margin_k
+                    ),
+                    alkaline_scale_advisory=bool(t_k_snap > T_CRIT_ALKALINE_K),
+                    m_distillate_kg=stage_md_kg,
+                    yield_liters=stage_yield_l,
+                    yield_liters_day=stage_yield_l_day,
+                    q_wall_in_peak_w=q_wall_in,
+                    q_condense_out_peak_w=q_cond_out,
+                    prescribed_area_m2=prescribed_area,
+                    condenser_surface="hull_condenser" if is_last else "interstage_wall",
+                    peak_wall_heat_flux_w_m2=peak_wall_flux,
+                    peak_condense_out_heat_flux_w_m2=peak_cond_out_flux,
+                    equiv_area_at_10kw_m2=equiv_area_10kw,
+                )
+            )
+
+        stage_waterfall = StageCascadeWaterfall(
+            is_partial=not run_completed,
+            k_peak=k_peak,
+            t_peak_s=t_peak_s,
+            t_peak_hours=t_peak_hours,
+            a_wall_m2=config.a_wall_m2,
+            a_hull_m2=config.a_hull_m2,
+            u_wall_w_m2_k=config.u_wall_w_m2_k,
+            u_hull_eff_w_m2_k=u_hull_eff,
+            q_hull_peak_w=float(peak_cas.q_hull_w),
+            reference_heat_flux_w_m2=_REFERENCE_HEAT_FLUX_W_M2,
+            stages=waterfall_items,
+        )
 
     # --- Tab 3: Closed First-Law Split & Scoped Second-Law Diagnostics ---
     w_min_sep = w_min_separation_j_kg(
         config.t_sea_k, config.s_sea_kg_kg, config.recovery_ratio
     )
-    if result.diagnostics is not None:
+    if not run_completed:
+        # Withhold all partial integrals & derived balances identically across Mojo & Python
+        energy_exergy = EnergyExergyBreakdown(
+            is_partial=True,
+            energy_balance_closed=False,
+            exergy_loss_1_available=False,
+            e_ap_inc_j=None,
+            e_loss_opt_j=None,
+            q_solar_total_j=None,
+            q_loss_1_total_j=None,
+            q_hull_total_j=None,
+            delta_h_streams_net_j=None,
+            delta_h_1_j=None,
+            exergy_thermal_in_j=None,
+            exergy_loss_1_j=None,
+            w_min_sep_j_kg=w_min_sep,
+            w_rev_bench_j=None,
+            exergy_unalloc_j=None,
+        )
+    elif result.diagnostics is not None:
         diag = result.diagnostics
         energy_exergy = EnergyExergyBreakdown(
-            is_partial=not run_completed,
-            energy_balance_closed=run_completed,
+            is_partial=False,
+            energy_balance_closed=True,
             exergy_loss_1_available=True,
             e_ap_inc_j=diag.e_ap_inc_j,
             e_loss_opt_j=diag.e_loss_opt_j,
@@ -745,11 +841,7 @@ def _build_simulate_response(
             exergy_unalloc_j=diag.exergy_unalloc_j,
         )
     else:
-        end_idx = (
-            len(step_status_int) - 1
-            if run_completed
-            else (last_valid_step_index if last_valid_step_index is not None else 0)
-        )
+        end_idx = len(step_status_int) - 1
         e_ap_inc_j = _integrate_incident_aperture_energy_j(
             forcing, config.aperture_area_m2, end_idx
         )
@@ -766,7 +858,7 @@ def _build_simulate_response(
         )
 
         exergy_thermal_in_j = summary.exergy_thermal_in_total_j
-        w_rev_bench_j = m_d_kg * w_min_sep
+        w_rev_bench_j = summary.m_distillate_total_kg * w_min_sep
         if mojo_exergy_loss_1 is not None:
             xi_loss_avail, xi_loss_val = mojo_exergy_loss_1
         else:
@@ -780,8 +872,8 @@ def _build_simulate_response(
             xi_unalloc_val = None
 
         energy_exergy = EnergyExergyBreakdown(
-            is_partial=not run_completed,
-            energy_balance_closed=run_completed,
+            is_partial=False,
+            energy_balance_closed=True,
             exergy_loss_1_available=xi_loss_avail,
             e_ap_inc_j=e_ap_inc_j,
             e_loss_opt_j=e_loss_opt_j,
@@ -859,10 +951,12 @@ def _build_simulate_response(
         completed_duration_s=completed_duration_s,
         is_standard_24h=is_standard_24h,
         run_completed=run_completed,
+        last_valid_step_index=last_valid_step_index,
+        last_valid_time_s=last_valid_time_s,
+        last_valid_time_hours=last_valid_time_hours,
         first_failed_step_index=first_failed_step_index,
         first_failed_time_s=first_failed_time_s,
         first_failed_time_hours=first_failed_time_hours,
-        last_valid_step_index=last_valid_step_index,
         config=config,
         kpis=kpis,
         diurnal=diurnal,

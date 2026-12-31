@@ -139,7 +139,12 @@ class SimulateRequest(BaseModel):
 
 
 class SimulationKPIs(BaseModel):
-    """Zone 1 KPI summary combining base-SI ground truth and display units."""
+    """Zone 1 KPI summary combining base-SI ground truth and display units.
+
+    When ``is_partial`` is ``True`` (``solver_status_code == -1``), all
+    cumulative totals, rates, ratios, and conservation residuals are withheld
+    as ``None`` while pre-halt trajectory extrema and status flags remain.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -147,25 +152,25 @@ class SimulationKPIs(BaseModel):
     is_partial: bool
     audit_passed: bool | None
 
-    # Base-SI quantities
-    m_distillate_total_kg: FiniteFloat
-    gor: FiniteFloat
+    # Base-SI cumulative totals & residuals (withheld as None on status == -1)
+    m_distillate_total_kg: FiniteFloat | None
+    gor: FiniteFloat | None
     t_k_1_peak: FiniteFloat
     s_max_kg_kg: FiniteFloat
-    q_solar_total_j: FiniteFloat
-    q_loss_1_total_j: FiniteFloat
-    q_hull_total_j: FiniteFloat
-    exergy_thermal_in_total_j: FiniteFloat
-    residual_water_mass: FiniteFloat
-    residual_salt_mass: FiniteFloat
-    residual_energy: FiniteFloat
+    q_solar_total_j: FiniteFloat | None
+    q_loss_1_total_j: FiniteFloat | None
+    q_hull_total_j: FiniteFloat | None
+    exergy_thermal_in_total_j: FiniteFloat | None
+    residual_water_mass: FiniteFloat | None
+    residual_salt_mass: FiniteFloat | None
+    residual_energy: FiniteFloat | None
     solver_status_code: int
     solver_status_label: SolverStatusLabel
     ffi_abi_version_echo: int
 
     # Single-boundary display-unit conversions (RHO_DISTILLATE_REF_KG_M3 = 998.2336)
-    yield_liters: FiniteFloat
-    specific_yield_l_m2: FiniteFloat
+    yield_liters: FiniteFloat | None
+    specific_yield_l_m2: FiniteFloat | None
     yield_liters_day: FiniteFloat | None
     specific_yield_l_m2_day: FiniteFloat | None
     specific_thermal_energy_kwh_m3: FiniteFloat | None
@@ -175,14 +180,18 @@ class SimulationKPIs(BaseModel):
     # Astra run-wide scaling safety diagnostics
     scaling_status: ScalingStatus
     run_wide_min_scaling_margin_k: FiniteFloat
-    sampled_min_scaling_margin_k: FiniteFloat
+    sampled_min_scaling_margin_k: FiniteFloat | None
     limiting_stage_index: int = Field(..., ge=1, le=MAX_STAGES)
     alkaline_scale_advisory: bool
     near_scaling_threshold: bool
 
 
 class DiurnalTelemetry(BaseModel):
-    """Tab 1 — Diurnal dynamics time-series payload."""
+    """Tab 1 — Diurnal dynamics time-series payload.
+
+    Simulated channels mask post-failure indices (``k >= first_failed_step_index``)
+    to ``None`` when ``run_completed`` is ``False``.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -191,15 +200,15 @@ class DiurnalTelemetry(BaseModel):
     dni_w_m2: list[FiniteFloat]
     dhi_w_m2: list[FiniteFloat]
     solar_zenith_deg: list[FiniteFloat]
-    t_1_c: list[FiniteFloat]
-    t_crit_stage1_hemi_c: list[FiniteFloat]
+    t_1_c: list[FiniteFloat | None]
+    t_crit_stage1_hemi_c: list[FiniteFloat | None]
     t_crit_alkaline_c: FiniteFloat
-    s_1_g_kg: list[FiniteFloat]
-    distillate_rate_l_hr: list[FiniteFloat]
-    q_solar_w: list[FiniteFloat]
-    q_loss_1_w: list[FiniteFloat]
-    q_hull_w: list[FiniteFloat]
-    sampled_min_scaling_margin_k_series: list[FiniteFloat]
+    s_1_g_kg: list[FiniteFloat | None]
+    distillate_rate_l_hr: list[FiniteFloat | None]
+    q_solar_w: list[FiniteFloat | None]
+    q_loss_1_w: list[FiniteFloat | None]
+    q_hull_w: list[FiniteFloat | None]
+    sampled_min_scaling_margin_k_series: list[FiniteFloat | None]
     step_status_code: list[int]
 
 
@@ -220,8 +229,8 @@ class StageWaterfallItem(BaseModel):
     run_wide_min_scaling_margin_k: FiniteFloat
     stage_scaling_status: ScalingStatus
     alkaline_scale_advisory: bool
-    m_distillate_kg: FiniteFloat
-    yield_liters: FiniteFloat
+    m_distillate_kg: FiniteFloat | None
+    yield_liters: FiniteFloat | None
     yield_liters_day: FiniteFloat | None
     q_wall_in_peak_w: FiniteFloat
     q_condense_out_peak_w: FiniteFloat
@@ -238,37 +247,41 @@ class StageCascadeWaterfall(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     is_partial: bool
-    k_peak: int = Field(..., ge=0)
-    t_peak_s: FiniteFloat
-    t_peak_hours: FiniteFloat
+    k_peak: int | None = Field(default=None, ge=0)
+    t_peak_s: FiniteFloat | None
+    t_peak_hours: FiniteFloat | None
     a_wall_m2: FiniteFloat
     a_hull_m2: FiniteFloat
     u_wall_w_m2_k: FiniteFloat
     u_hull_eff_w_m2_k: FiniteFloat
-    q_hull_peak_w: FiniteFloat
+    q_hull_peak_w: FiniteFloat | None
     reference_heat_flux_w_m2: FiniteFloat = 10000.0
     stages: list[StageWaterfallItem]
 
 
 class EnergyExergyBreakdown(BaseModel):
-    """Tab 3 — Closed First-Law energy split & scoped Second-Law diagnostics."""
+    """Tab 3 — Closed First-Law energy split & scoped Second-Law diagnostics.
+
+    All cumulative energy/exergy integrals are withheld as ``None`` when
+    ``is_partial`` is ``True`` (``solver_status_code == -1``).
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     is_partial: bool
     energy_balance_closed: bool
     exergy_loss_1_available: bool
-    e_ap_inc_j: FiniteFloat
-    e_loss_opt_j: FiniteFloat
-    q_solar_total_j: FiniteFloat
-    q_loss_1_total_j: FiniteFloat
-    q_hull_total_j: FiniteFloat
-    delta_h_streams_net_j: FiniteFloat
-    delta_h_1_j: FiniteFloat
-    exergy_thermal_in_j: FiniteFloat
+    e_ap_inc_j: FiniteFloat | None
+    e_loss_opt_j: FiniteFloat | None
+    q_solar_total_j: FiniteFloat | None
+    q_loss_1_total_j: FiniteFloat | None
+    q_hull_total_j: FiniteFloat | None
+    delta_h_streams_net_j: FiniteFloat | None
+    delta_h_1_j: FiniteFloat | None
+    exergy_thermal_in_j: FiniteFloat | None
     exergy_loss_1_j: FiniteFloat | None
     w_min_sep_j_kg: FiniteFloat
-    w_rev_bench_j: FiniteFloat
+    w_rev_bench_j: FiniteFloat | None
     exergy_unalloc_j: FiniteFloat | None
 
 
@@ -308,13 +321,15 @@ class SimulateResponse(BaseModel):
     solve_time_ms: FiniteFloat
     rho_distillate_ref_kg_m3: FiniteFloat = RHO_DISTILLATE_REF_KG_M3
     horizon_duration_s: FiniteFloat
-    completed_duration_s: FiniteFloat
+    completed_duration_s: FiniteFloat | None
     is_standard_24h: bool
     run_completed: bool
+    last_valid_step_index: int | None
+    last_valid_time_s: FiniteFloat | None
+    last_valid_time_hours: FiniteFloat | None
     first_failed_step_index: int | None
     first_failed_time_s: FiniteFloat | None
     first_failed_time_hours: FiniteFloat | None
-    last_valid_step_index: int | None
     config: SimulationConfig
     kpis: SimulationKPIs
     diurnal: DiurnalTelemetry

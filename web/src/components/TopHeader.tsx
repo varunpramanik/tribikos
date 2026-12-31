@@ -80,14 +80,14 @@ export function TopHeader({
   const isNon24hComplete = Boolean(
     simulation && simulation.run_completed && !simulation.is_standard_24h,
   );
-  const failHHMM = simulation
-    ? formatHoursHHMM(
-        simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
-      )
-    : "--:--";
-  const validHHMM = simulation
-    ? formatHoursHHMM(simulation.completed_duration_s / 3600)
-    : "--:--";
+  const validHHMM =
+    simulation && simulation.last_valid_time_hours !== null
+      ? formatHoursHHMM(simulation.last_valid_time_hours)
+      : "none";
+  const failHHMM =
+    simulation && simulation.first_failed_time_hours !== null
+      ? formatHoursHHMM(simulation.first_failed_time_hours)
+      : "--:--";
 
   return (
     <header className="shrink-0 border-b border-slate-800/90 bg-[#0a1020]/95 px-4 py-2.5">
@@ -267,7 +267,7 @@ export function TopHeader({
 
       {/* Row 3: Primary KPI Strip */}
       <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        {/* KPI 1: Freshwater Yield (suppressed when run fails) */}
+        {/* KPI 1: Freshwater Yield (strictly WITHHELD when run fails) */}
         <div
           className={`rounded-lg border px-3 py-2 ${
             isFailed
@@ -292,9 +292,9 @@ export function TopHeader({
             <div className="mt-0.5 font-mono-num text-lg font-bold text-slate-50">—</div>
           ) : isFailed || kpis.yield_liters_day === null ? (
             <div className="mt-0.5 flex flex-wrap items-baseline justify-between gap-1.5">
-              <span className="font-mono-num text-base font-bold text-rose-300">INCOMPLETE</span>
+              <span className="font-mono-num text-base font-bold text-rose-300">WITHHELD</span>
               <span className="font-mono-num text-[11px] text-rose-200/90">
-                Partial (00:00–{validHHMM}): {formatFixed(kpis.yield_liters, 2)} L
+                Last valid: {validHHMM} · Failed: {failHHMM}
               </span>
             </div>
           ) : (
@@ -312,7 +312,7 @@ export function TopHeader({
           )}
         </div>
 
-        {/* KPI 2: GOR & Specific Thermal Energy */}
+        {/* KPI 2: GOR & Specific Thermal Energy (strictly WITHHELD when run fails) */}
         <div
           className={`rounded-lg border px-3 py-2 ${
             isFailed
@@ -326,14 +326,11 @@ export function TopHeader({
           </div>
           {!kpis ? (
             <div className="mt-0.5 font-mono-num text-lg font-bold text-slate-50">—</div>
-          ) : isFailed || kpis.is_partial ? (
-            <div className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className="font-mono-num text-base font-bold text-rose-200">
-                {formatFixed(kpis.gor, 2)}{" "}
-                <span className="text-xs font-medium text-rose-300">(Partial)</span>
-              </span>
-              <span className="font-mono-num text-xs text-rose-200/85">
-                Halted at {failHHMM}
+          ) : isFailed || kpis.is_partial || kpis.gor === null ? (
+            <div className="mt-0.5 flex flex-wrap items-baseline justify-between gap-2">
+              <span className="font-mono-num text-base font-bold text-rose-300">WITHHELD</span>
+              <span className="font-mono-num text-[11px] text-rose-200/85">
+                Halted in ({validHHMM}, {failHHMM}]
               </span>
             </div>
           ) : (
@@ -373,18 +370,23 @@ export function TopHeader({
               <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
             </div>
           </div>
-          <div className="mt-0.5 flex items-baseline gap-2">
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
             <span className="font-mono-num text-lg font-bold text-slate-50">
               {kpis ? `${formatFixed(kpis.t_1_peak_c, 2)} °C` : "—"}
             </span>
-            <span className="ml-auto font-mono-num text-xs text-slate-400">
-              {kpis ? (
+            <span className="ml-auto font-mono-num text-[11px] text-slate-400">
+              {!kpis ? (
+                "—"
+              ) : isFailed ? (
+                <>
+                  Pre-halt peak (&lt; {failHHMM}) · S<sub>max</sub> {formatFixed(kpis.s_max_g_kg, 1)}{" "}
+                  g/kg
+                </>
+              ) : (
                 <>
                   {formatFixed(kpis.t_k_1_peak, 2)} K · S<sub>max</sub>{" "}
                   {formatFixed(kpis.s_max_g_kg, 1)} g/kg
                 </>
-              ) : (
-                "—"
               )}
             </span>
           </div>
@@ -433,7 +435,9 @@ export function TopHeader({
           </div>
           <div className="mt-1 font-mono-num text-xs font-semibold">
             {kpis
-              ? `${kpis.is_partial ? "Pre-Failure Partial Min Margin" : "Run-Wide Min Margin"}: ${formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K (Limiting: Stage ${kpis.limiting_stage_index})`
+              ? isFailed || kpis.is_partial
+                ? `Pre-Halt Min Margin (< ${failHHMM}): ${formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K (Limiting: Stage ${kpis.limiting_stage_index})`
+                : `Run-Wide Min Margin: ${formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K (Limiting: Stage ${kpis.limiting_stage_index})`
               : "Run-Wide Min Margin: —"}
           </div>
         </div>
@@ -479,10 +483,11 @@ export function TopHeader({
         >
           <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
           <span>
-            <strong>INFEASIBLE_OR_NONCONVERGED (Status −1):</strong> First failed sample at{" "}
-            <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time — daily
-            figures &amp; 24-hr balances suppressed. Solver exited Sharqawy/cascade physical bounds
-            (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg).
+            <strong>INFEASIBLE_OR_NONCONVERGED (Status −1):</strong> Last valid plotted sample{" "}
+            <span className="font-mono-num font-semibold">t = {validHHMM}</span> · First failed
+            sample <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time —
+            daily &amp; partial cumulative totals withheld. Solver exited Sharqawy/cascade physical
+            bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg).
           </span>
         </div>
       )}

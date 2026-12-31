@@ -15,19 +15,23 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
 
   const isFailed = !simulation.run_completed;
   const failIdx = simulation.first_failed_step_index ?? 0;
-  const failHHMM = formatHoursHHMM(
-    simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
-  );
-  const validHHMM = formatHoursHHMM(simulation.completed_duration_s / 3600);
+  const validHHMM =
+    simulation.last_valid_time_hours !== null
+      ? formatHoursHHMM(simulation.last_valid_time_hours)
+      : "none";
+  const failHHMM =
+    simulation.first_failed_time_hours !== null
+      ? formatHoursHHMM(simulation.first_failed_time_hours)
+      : "--:--";
   const horizonHours = Math.max(1, simulation.horizon_duration_s / 3600);
   const xRange = useMemo<[number, number]>(
     () => (simulation.is_standard_24h ? [0, 24] : [0, horizonHours]),
     [simulation.is_standard_24h, horizonHours],
   );
 
-  // Stop simulated state traces strictly at the last valid sample (never flatline failed steps)
+  // Defensively mask post-failure indices to null (API already masks, never flatline)
   const maskedSeries = useMemo(() => {
-    const mask = (arr: number[]): Array<number | null> =>
+    const mask = (arr: Array<number | null>): Array<number | null> =>
       isFailed ? arr.map((v, idx) => (idx >= failIdx ? null : v)) : arr;
     return {
       qSolarW: mask(diurnal.q_solar_w),
@@ -216,13 +220,18 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
     [failMarkerShapes, xRange, simulation.is_standard_24h],
   );
 
-  const massOk = kpis.residual_water_mass < 1e-6;
-  const saltOk = kpis.residual_salt_mass < 1e-6;
-  const energyOk = kpis.residual_energy < 1e-5;
+  const massOk = kpis.residual_water_mass !== null && kpis.residual_water_mass < 1e-6;
+  const saltOk = kpis.residual_salt_mass !== null && kpis.residual_salt_mass < 1e-6;
+  const energyOk = kpis.residual_energy !== null && kpis.residual_energy < 1e-5;
   const auditPassed = kpis.audit_passed;
   const horizonLabel = simulation.is_standard_24h
     ? "24-Hr"
     : `${(simulation.horizon_duration_s / 3600).toFixed(1)}-Hr`;
+
+  const sampledMarginText =
+    kpis.sampled_min_scaling_margin_k !== null
+      ? `${formatSigned(kpis.sampled_min_scaling_margin_k, 2)} K`
+      : "—";
 
   return (
     <div className="space-y-3">
@@ -233,11 +242,12 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
         >
           <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300 mt-0.5" aria-hidden="true" />
           <span>
-            <strong>Incomplete Solve (Status −1):</strong> Halted at{" "}
-            <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time.
-            Simulated traces stop at the last valid sample (
-            <span className="font-mono-num">{validHHMM}</span>); daily totals and 24-hr audit
-            verdict are suppressed.
+            <strong>Incomplete Solve (Status −1):</strong> Last valid plotted sample{" "}
+            <span className="font-mono-num font-semibold">t = {validHHMM}</span> · First failed
+            sample <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time.
+            Cumulative totals and conservation residuals are withheld because internal{" "}
+            <span className="font-mono-num">RK45</span> substeps stopped inside{" "}
+            <span className="font-mono-num">({validHHMM}, {failHHMM}]</span>.
           </span>
         </div>
       )}
@@ -259,7 +269,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
           Stage-1 Brine Temperature vs. Retrograde Scaling Thresholds
           {isFailed && (
             <span className="ml-2 font-mono-num text-[10px] font-medium text-rose-300">
-              (Halted at {failHHMM})
+              (Valid ≤ {validHHMM} · Failed {failHHMM})
             </span>
           )}
         </h3>
@@ -270,19 +280,34 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
           ariaLabel="Stage-1 brine temperature trajectory compared against hemihydrate and alkaline scaling limits"
         />
         <p className="mt-1 px-1 text-[11px] text-slate-400">
-          Plotted curve shows discrete sampled points (sampled min margin{" "}
-          <span className="font-mono-num text-slate-200">
-            {formatSigned(kpis.sampled_min_scaling_margin_k, 2)} K
-          </span>
-          ); safety badges enforce the{" "}
-          <strong className="text-slate-200">
-            {isFailed ? "pre-failure continuous minimum margin" : "continuous run-wide minimum margin"}
-          </strong>{" "}
-          (
-          <span className="font-mono-num text-cyan-200">
-            {formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K
-          </span>{" "}
-          at Stage {kpis.limiting_stage_index}).
+          {isFailed ? (
+            <>
+              Plotted curve shows discrete valid samples ≤{" "}
+              <span className="font-mono-num text-slate-300">{validHHMM}</span> (sampled min margin
+              over valid samples ≤ {validHHMM}:{" "}
+              <span className="font-mono-num text-slate-200">{sampledMarginText}</span>); safety
+              badges enforce the{" "}
+              <strong className="text-slate-200">
+                pre-halt trajectory min margin (&lt; {failHHMM})
+              </strong>{" "}
+              :{" "}
+              <span className="font-mono-num text-cyan-200">
+                {formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K
+              </span>{" "}
+              at Stage {kpis.limiting_stage_index}.
+            </>
+          ) : (
+            <>
+              Plotted curve shows discrete sampled points (sampled min margin{" "}
+              <span className="font-mono-num text-slate-200">{sampledMarginText}</span>); safety
+              badges enforce the{" "}
+              <strong className="text-slate-200">continuous run-wide minimum margin</strong> (
+              <span className="font-mono-num text-cyan-200">
+                {formatSigned(kpis.run_wide_min_scaling_margin_k, 2)} K
+              </span>{" "}
+              at Stage {kpis.limiting_stage_index}).
+            </>
+          )}
         </p>
       </div>
 
@@ -291,7 +316,7 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
           Hourly Freshwater Distillate Flow Rate (L/hr)
           {isFailed && (
             <span className="ml-2 font-mono-num text-[10px] font-medium text-rose-300">
-              (Partial 00:00–{validHHMM})
+              (Valid samples ≤ {validHHMM})
             </span>
           )}
         </h3>
@@ -326,14 +351,14 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
               )}
               <span>
                 {isFailed || auditPassed === null
-                  ? `Partial Pre-Failure Conservation Residuals (00:00–${validHHMM} only)`
+                  ? "First-Law Conservation Residuals (Withheld — Incomplete Run)"
                   : `First-Law Conservation Residuals (${horizonLabel} Integral Audit)`}
               </span>
             </span>
             {isFailed || auditPassed === null ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/60 bg-rose-950/80 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
                 <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-                INCOMPLETE RUN (HALTED {failHHMM})
+                WITHHELD (FAILED BY {failHHMM})
               </span>
             ) : (
               <span
@@ -358,9 +383,10 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
           <div className="border-t border-slate-800/80 p-3 space-y-2.5 text-xs">
             {(isFailed || auditPassed === null) && (
               <p className="rounded border border-rose-500/45 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200 leading-snug">
-                These residuals cover only accepted pre-failure steps (00:00–{validHHMM}). Because
-                the solver halted at {failHHMM}, the remainder of the day is uncomputed and no
-                24-hour conservation pass verdict is granted.
+                Conservation residuals are withheld on incomplete runs because internal{" "}
+                <span className="font-mono-num">RK45</span> substeps stopped inside{" "}
+                <span className="font-mono-num">({validHHMM}, {failHHMM}]</span> with no closed
+                horizon integral.
               </p>
             )}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -389,15 +415,18 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
                   className="rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2"
                 >
                   <div className="text-[11px] text-slate-400">{row.label}</div>
-                  <div className="mt-0.5 flex items-baseline justify-between gap-2">
-                    <span className="font-mono-num font-semibold text-slate-100">
-                      {formatScientific(row.value, 2)}
-                    </span>
-                    {isFailed || auditPassed === null ? (
-                      <span className="font-mono-num text-[10px] font-medium text-rose-300">
-                        PRE-FAILURE ONLY
+                  {isFailed || auditPassed === null || row.value === null ? (
+                    <div className="mt-0.5 space-y-0.5">
+                      <div className="font-mono-num font-semibold text-rose-300">WITHHELD</div>
+                      <div className="font-mono-num text-[10px] text-slate-400">
+                        Unaligned partial halt in ({validHHMM}, {failHHMM}]
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                      <span className="font-mono-num font-semibold text-slate-100">
+                        {formatScientific(row.value, 2)}
                       </span>
-                    ) : (
                       <span
                         className={`font-mono-num text-[10px] font-semibold ${
                           row.ok ? "text-emerald-300" : "text-rose-300"
@@ -405,8 +434,8 @@ export function DiurnalTab({ simulation }: DiurnalTabProps) {
                       >
                         {row.ok ? `PASS (${row.limit})` : `EXCEEDS ${row.limit}`}
                       </span>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

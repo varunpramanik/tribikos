@@ -153,7 +153,10 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
   const gap = nStages > 8 ? 2 : 3;
   const stageH = (stackHeight - gap * (nStages - 1)) / nStages;
 
-  const peakTimeLabel = waterfall ? formatHoursHHMM(waterfall.t_peak_hours) : "--:--";
+  const peakTimeLabel =
+    waterfall && waterfall.t_peak_hours !== null
+      ? formatHoursHHMM(waterfall.t_peak_hours)
+      : "none";
   const flipZenithLabel = sunZenithDeg > 2 || apX > 250;
   const flipSunLabel = sunX > 286;
 
@@ -742,7 +745,9 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
         <div className="rounded-md border border-sky-500/35 bg-sky-950/30 px-2.5 py-1.5 flex items-center justify-between gap-2">
           <span className="text-[10px] text-sky-300">Q̇_hull peak</span>
           <strong className="text-sky-200">
-            {waterfall ? `${Math.round(waterfall.q_hull_peak_w)} W` : "—"}
+            {waterfall && waterfall.q_hull_peak_w !== null
+              ? `${Math.round(waterfall.q_hull_peak_w)} W`
+              : "—"}
           </strong>
         </div>
       </div>

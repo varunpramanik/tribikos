@@ -104,22 +104,22 @@ export interface PresetsResponse {
 export interface SimulationKPIs {
   is_partial: boolean;
   audit_passed: boolean | null;
-  m_distillate_total_kg: number;
-  gor: number;
+  m_distillate_total_kg: number | null;
+  gor: number | null;
   t_k_1_peak: number;
   s_max_kg_kg: number;
-  q_solar_total_j: number;
-  q_loss_1_total_j: number;
-  q_hull_total_j: number;
-  exergy_thermal_in_total_j: number;
-  residual_water_mass: number;
-  residual_salt_mass: number;
-  residual_energy: number;
+  q_solar_total_j: number | null;
+  q_loss_1_total_j: number | null;
+  q_hull_total_j: number | null;
+  exergy_thermal_in_total_j: number | null;
+  residual_water_mass: number | null;
+  residual_salt_mass: number | null;
+  residual_energy: number | null;
   solver_status_code: number;
   solver_status_label: SolverStatusLabel;
   ffi_abi_version_echo: number;
-  yield_liters: number;
-  specific_yield_l_m2: number;
+  yield_liters: number | null;
+  specific_yield_l_m2: number | null;
   yield_liters_day: number | null;
   specific_yield_l_m2_day: number | null;
   specific_thermal_energy_kwh_m3: number | null;
@@ -127,7 +127,7 @@ export interface SimulationKPIs {
   s_max_g_kg: number;
   scaling_status: ScalingStatus;
   run_wide_min_scaling_margin_k: number;
-  sampled_min_scaling_margin_k: number;
+  sampled_min_scaling_margin_k: number | null;
   limiting_stage_index: number;
   alkaline_scale_advisory: boolean;
   near_scaling_threshold: boolean;
@@ -139,15 +139,15 @@ export interface DiurnalTelemetry {
   dni_w_m2: number[];
   dhi_w_m2: number[];
   solar_zenith_deg: number[];
-  t_1_c: number[];
-  t_crit_stage1_hemi_c: number[];
+  t_1_c: Array<number | null>;
+  t_crit_stage1_hemi_c: Array<number | null>;
   t_crit_alkaline_c: number;
-  s_1_g_kg: number[];
-  distillate_rate_l_hr: number[];
-  q_solar_w: number[];
-  q_loss_1_w: number[];
-  q_hull_w: number[];
-  sampled_min_scaling_margin_k_series: number[];
+  s_1_g_kg: Array<number | null>;
+  distillate_rate_l_hr: Array<number | null>;
+  q_solar_w: Array<number | null>;
+  q_loss_1_w: Array<number | null>;
+  q_hull_w: Array<number | null>;
+  sampled_min_scaling_margin_k_series: Array<number | null>;
   step_status_code: number[];
 }
 
@@ -164,8 +164,8 @@ export interface StageWaterfallItem {
   run_wide_min_scaling_margin_k: number;
   stage_scaling_status: ScalingStatus;
   alkaline_scale_advisory: boolean;
-  m_distillate_kg: number;
-  yield_liters: number;
+  m_distillate_kg: number | null;
+  yield_liters: number | null;
   yield_liters_day: number | null;
   q_wall_in_peak_w: number;
   q_condense_out_peak_w: number;
@@ -178,14 +178,14 @@ export interface StageWaterfallItem {
 
 export interface StageCascadeWaterfall {
   is_partial: boolean;
-  k_peak: number;
-  t_peak_s: number;
-  t_peak_hours: number;
+  k_peak: number | null;
+  t_peak_s: number | null;
+  t_peak_hours: number | null;
   a_wall_m2: number;
   a_hull_m2: number;
   u_wall_w_m2_k: number;
   u_hull_eff_w_m2_k: number;
-  q_hull_peak_w: number;
+  q_hull_peak_w: number | null;
   reference_heat_flux_w_m2: number;
   stages: StageWaterfallItem[];
 }
@@ -194,17 +194,17 @@ export interface EnergyExergyBreakdown {
   is_partial: boolean;
   energy_balance_closed: boolean;
   exergy_loss_1_available: boolean;
-  e_ap_inc_j: number;
-  e_loss_opt_j: number;
-  q_solar_total_j: number;
-  q_loss_1_total_j: number;
-  q_hull_total_j: number;
-  delta_h_streams_net_j: number;
-  delta_h_1_j: number;
-  exergy_thermal_in_j: number;
+  e_ap_inc_j: number | null;
+  e_loss_opt_j: number | null;
+  q_solar_total_j: number | null;
+  q_loss_1_total_j: number | null;
+  q_hull_total_j: number | null;
+  delta_h_streams_net_j: number | null;
+  delta_h_1_j: number | null;
+  exergy_thermal_in_j: number | null;
   exergy_loss_1_j: number | null;
   w_min_sep_j_kg: number;
-  w_rev_bench_j: number;
+  w_rev_bench_j: number | null;
   exergy_unalloc_j: number | null;
 }
 
@@ -243,13 +243,15 @@ export interface SimulateResponse {
   solve_time_ms: number;
   rho_distillate_ref_kg_m3: number;
   horizon_duration_s: number;
-  completed_duration_s: number;
+  completed_duration_s: number | null;
   is_standard_24h: boolean;
   run_completed: boolean;
+  last_valid_step_index: number | null;
+  last_valid_time_s: number | null;
+  last_valid_time_hours: number | null;
   first_failed_step_index: number | null;
   first_failed_time_s: number | null;
   first_failed_time_hours: number | null;
-  last_valid_step_index: number | null;
   config: SimulationConfig;
   kpis: SimulationKPIs;
   diurnal: DiurnalTelemetry;

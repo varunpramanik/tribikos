@@ -41,23 +41,27 @@ export function ExergyTradespaceTab({
   const { energy_exergy: ee, config } = simulation;
 
   const isFailed = !simulation.run_completed || !ee.energy_balance_closed;
-  const failHHMM = formatHoursHHMM(
-    simulation.first_failed_time_hours ?? simulation.completed_duration_s / 3600,
-  );
-  const validHHMM = formatHoursHHMM(simulation.completed_duration_s / 3600);
+  const validHHMM =
+    simulation.last_valid_time_hours !== null
+      ? formatHoursHHMM(simulation.last_valid_time_hours)
+      : "none";
+  const failHHMM =
+    simulation.first_failed_time_hours !== null
+      ? formatHoursHHMM(simulation.first_failed_time_hours)
+      : "--:--";
   const horizonLabel = simulation.is_standard_24h
     ? "24-Hr"
     : `${(simulation.horizon_duration_s / 3600).toFixed(1)}-Hr`;
 
-  // --- Closed First-Law Energy Split (MJ) ---
+  // --- Closed First-Law Energy Split (MJ) — only rendered when energy_balance_closed ---
   const firstLawValuesMJ = useMemo(
     () => [
-      ee.e_ap_inc_j / 1e6,
-      ee.e_loss_opt_j / 1e6,
-      ee.q_loss_1_total_j / 1e6,
-      ee.q_hull_total_j / 1e6,
-      ee.delta_h_streams_net_j / 1e6,
-      ee.delta_h_1_j / 1e6,
+      (ee.e_ap_inc_j ?? 0) / 1e6,
+      (ee.e_loss_opt_j ?? 0) / 1e6,
+      (ee.q_loss_1_total_j ?? 0) / 1e6,
+      (ee.q_hull_total_j ?? 0) / 1e6,
+      (ee.delta_h_streams_net_j ?? 0) / 1e6,
+      (ee.delta_h_1_j ?? 0) / 1e6,
     ],
     [ee],
   );
@@ -176,8 +180,7 @@ export function ExergyTradespaceTab({
       (statusRow) => statusRow.map((code) => (code === -1 ? 1 : null)),
     );
 
-    const traces: PlotData[] = [
-      // Discrete cell-accurate heatmap (zsmooth: false, zero interpolation across failed cells)
+    return [
       {
         type: "heatmap",
         x: sweep.concentrations,
@@ -196,7 +199,6 @@ export function ExergyTradespaceTab({
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
           `${metricLabel}: %{z:.2f}<extra></extra>`,
       },
-      // Dedicated Unavailable (status === -1) heatmap overlay with explicit reason tooltip
       {
         type: "heatmap",
         name: "Unavailable (Status −1)",
@@ -217,7 +219,6 @@ export function ExergyTradespaceTab({
           "<b>UNAVAILABLE — Failed Solve (Status −1)</b><br>" +
           "Exited Sharqawy/cascade bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg)<extra></extra>",
       },
-      // 3.0 K Warning contour line (masked so it never bridges failed cells)
       {
         type: "contour",
         name: "3.0 K Warning",
@@ -237,7 +238,6 @@ export function ExergyTradespaceTab({
         line: { color: "#f59e0b", width: 2, dash: "dash" },
         hoverinfo: "skip",
       },
-      // 0.0 K Critical Gypsum Scaling contour line (masked so it never bridges failed cells)
       {
         type: "contour",
         name: "0.0 K Critical Gypsum",
@@ -257,7 +257,6 @@ export function ExergyTradespaceTab({
         line: { color: "#f43f5e", width: 2.5 },
         hoverinfo: "skip",
       },
-      // Active (N, C) operating point crosshair
       {
         type: "scatter",
         mode: "markers",
@@ -283,8 +282,6 @@ export function ExergyTradespaceTab({
         }<extra></extra>`,
       },
     ];
-
-    return traces;
   }, [
     sweep,
     metric,
@@ -326,62 +323,29 @@ export function ExergyTradespaceTab({
 
   return (
     <div className="space-y-3">
-      {/* Sections 1 & 2: Closed First-Law Energy & Second-Law Diagnostics (suppressed on failed runs) */}
+      {/* Sections 1 & 2: Closed First-Law Energy & Second-Law Diagnostics (withheld on failed runs) */}
       {isFailed ? (
         <div
           role="alert"
-          className="rounded-lg border border-rose-500/60 bg-rose-950/35 p-3.5 space-y-2.5"
+          className="rounded-lg border border-rose-500/60 bg-rose-950/35 p-3.5 space-y-2"
         >
           <div className="flex items-start gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0 text-rose-300 mt-0.5" aria-hidden="true" />
             <div>
               <h3 className="text-xs font-semibold text-rose-100">
-                Closed 24-Hr Energy &amp; Exergy Balance Suppressed (Failed Run — Status −1 at{" "}
-                {failHHMM})
+                Closed Energy &amp; Exergy Balance Withheld (Failed Run — Status −1)
               </h3>
-              <p className="mt-1 text-[11px] text-rose-200/90 leading-snug">
-                The solver exited valid Sharqawy/cascade thermodynamic bounds before completing the
-                modeled horizon. Full-day energy closures and Second-Law balances are withheld so
-                partial pre-failure integrals are never mistaken for a closed 24-hour budget.
+              <p className="mt-1 font-mono-num text-[11px] text-rose-200">
+                Last valid plotted sample: <strong>t = {validHHMM}</strong> · First failed sample:{" "}
+                <strong>t = {failHHMM}</strong>
               </p>
-            </div>
-          </div>
-
-          <div className="border-t border-rose-500/30 pt-2">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-300 mb-1.5">
-              Partial Pre-Failure Accumulations (00:00–{validHHMM} only — NOT a closed 24-hr balance)
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono-num text-[11px]">
-              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
-                <div className="text-[10px] text-slate-400">Q_solar (partial)</div>
-                <div className="font-semibold text-slate-200">
-                  {formatMegajoules(ee.q_solar_total_j, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
-                <div className="text-[10px] text-slate-400">Q_loss,1 (partial)</div>
-                <div className="font-semibold text-slate-200">
-                  {formatMegajoules(ee.q_loss_1_total_j, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
-                <div className="text-[10px] text-slate-400">Q_hull (partial)</div>
-                <div className="font-semibold text-slate-200">
-                  {formatMegajoules(ee.q_hull_total_j, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
-                <div className="text-[10px] text-slate-400">ΔH₁ (partial)</div>
-                <div className="font-semibold text-slate-200">
-                  {formatMegajoules(ee.delta_h_1_j, 2)}
-                </div>
-              </div>
-              <div className="rounded border border-rose-500/30 bg-slate-950/70 px-2 py-1.5">
-                <div className="text-[10px] text-slate-400">Ξ_in (partial)</div>
-                <div className="font-semibold text-slate-200">
-                  {formatMegajoules(ee.exergy_thermal_in_j, 3)}
-                </div>
-              </div>
+              <p className="mt-1 text-[11px] text-rose-200/90 leading-snug">
+                All cumulative First-Law energy and Second-Law exergy integrals are withheld as{" "}
+                <span className="font-mono-num">null</span> on incomplete runs because internal{" "}
+                <span className="font-mono-num">RK45</span> substeps halted inside{" "}
+                <span className="font-mono-num">({validHHMM}, {failHHMM}]</span> before completing
+                the modeled horizon, leaving no aligned closed-horizon energy budget.
+              </p>
             </div>
           </div>
         </div>
