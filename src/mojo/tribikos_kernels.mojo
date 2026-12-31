@@ -2183,6 +2183,7 @@ def _solve_diurnal_core(
         y: Array[Float64, STATE_CAP],
         allow_fsal_cache: Bool,
         skip_safe_cascade: Bool,
+        mut out_margins: Array[Float64, MAX_STAGES],
     ) {
         imm n_stages,
         imm ua_wall,
@@ -2205,6 +2206,9 @@ def _solve_diurnal_core(
         mut traj_stage_ever_active,
         mut traj_any_active,
     } -> Tuple[Bool, Float64, Float64]:
+        for i in range(n_stages):
+            out_margins[i] = 1.0e300
+
         var m_salt_val = y[Y_M_SALT_1]
         var h_1_val = y[Y_H_1]
         var rec = _recover_stage1_state(m_salt_val, h_1_val, m_1, t_guess, False)
@@ -2233,6 +2237,8 @@ def _solve_diurnal_core(
                 if all_in_dom:
                     use_fsal = True
 
+        # Restrict skip_safe_cascade strictly to N == 1 so downstream metallic
+        # stages (2..N) scaling margins are never hidden at accepted midpoints.
         var skip_n1_safe = (
             skip_safe_cascade and n_stages == 1 and s_1 <= s_1_guaranteed_safe_max
         )
@@ -2243,30 +2249,31 @@ def _solve_diurnal_core(
                 if s_1 > traj_s_max:
                     traj_s_max = s_1
                 var sc1_m = stage_scaling_margin_k(t_k_1, s_1, True)
+                out_margins[0] = sc1_m
                 if sc1_m < traj_stage_min_margin[0]:
                     traj_stage_min_margin[0] = sc1_m
                 traj_stage_ever_active[0] = True
                 return (True, t_k_1, s_1)
 
-            if not (skip_safe_cascade and s_1 <= s_1_guaranteed_safe_max):
-                solve_med_cascade_inplace(
-                    cas_val_buf, t_k_1, s_1, n_stages, ua_wall, ua_hull,
-                    t_sea, s_sea, r_w, warm, False,
-                )
-                if cas_val_buf.status == STATUS_INFEASIBLE:
-                    return (False, t_k_1, s_1)
-                solved_local = True
-                if cas_val_buf.status == STATUS_OK:
-                    warm.valid = True
-                    for i in range(n_stages):
-                        warm.t_k[i] = cas_val_buf.t_k[i]
-                        warm.s[i] = cas_val_buf.s[i]
+            solve_med_cascade_inplace(
+                cas_val_buf, t_k_1, s_1, n_stages, ua_wall, ua_hull,
+                t_sea, s_sea, r_w, warm, False,
+            )
+            if cas_val_buf.status == STATUS_INFEASIBLE:
+                return (False, t_k_1, s_1)
+            solved_local = True
+            if cas_val_buf.status == STATUS_OK:
+                warm.valid = True
+                for i in range(n_stages):
+                    warm.t_k[i] = cas_val_buf.t_k[i]
+                    warm.s[i] = cas_val_buf.s[i]
 
         if t_k_1 > traj_t_k_1_peak:
             traj_t_k_1_peak = t_k_1
         if s_1 > traj_s_max:
             traj_s_max = s_1
         var sc1_m = stage_scaling_margin_k(t_k_1, s_1, True)
+        out_margins[0] = sc1_m
         if sc1_m < traj_stage_min_margin[0]:
             traj_stage_min_margin[0] = sc1_m
         traj_stage_ever_active[0] = True
@@ -2279,6 +2286,7 @@ def _solve_diurnal_core(
                     if s_i > traj_s_max:
                         traj_s_max = s_i
                     var m_i = stage_scaling_margin_k(cas_buf.t_k[i], s_i, False)
+                    out_margins[i] = m_i
                     if m_i < traj_stage_min_margin[i]:
                         traj_stage_min_margin[i] = m_i
                     traj_stage_ever_active[i] = True
@@ -2290,6 +2298,7 @@ def _solve_diurnal_core(
                     if s_i > traj_s_max:
                         traj_s_max = s_i
                     var m_i = stage_scaling_margin_k(cas_val_buf.t_k[i], s_i, False)
+                    out_margins[i] = m_i
                     if m_i < traj_stage_min_margin[i]:
                         traj_stage_min_margin[i] = m_i
                     traj_stage_ever_active[i] = True
@@ -2451,7 +2460,14 @@ def _solve_diurnal_core(
 
     # Validate initial state at k = 0
     var faulted = False
-    var v0 = validate_and_record_accepted(y0, False, False)
+    var prev_stage_margins = Array[Float64, MAX_STAGES](fill=1.0e300)
+    var mid_stage_margins = Array[Float64, MAX_STAGES](fill=1.0e300)
+    var end_stage_margins = Array[Float64, MAX_STAGES](fill=1.0e300)
+    var tmp_stage_margins = Array[Float64, MAX_STAGES](fill=1.0e300)
+    var octile_margins = Array[Float64, 9 * MAX_STAGES](fill=1.0e300)
+    var cas_opt_buf = CascadeResult()
+
+    var v0 = validate_and_record_accepted(y0, False, False, prev_stage_margins)
     var t_cur = v0[1]
     var s_cur = v0[2]
     if not v0[0]:
@@ -2763,17 +2779,21 @@ def _solve_diurnal_core(
                 var t_prev_state = t_cur
                 var s_prev_state = s_cur
 
-                var v_end = validate_and_record_accepted(y_new, True, True)
+                var v_end = validate_and_record_accepted(
+                    y_new, True, True, end_stage_margins
+                )
                 if not v_end[0]:
                     seg_faulted = True
                     break
                 var t_end_s = v_end[1]
                 var s_end_s = v_end[2]
 
-                # Dense-output midpoint validation
+                # Dense-output midpoint validation (never skips Stages 2..N when active)
                 _dense_eval_state(0.5, h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense)
                 var h1_mid = y_dense[Y_H_1]
-                var v_mid = validate_and_record_accepted(y_dense, False, True)
+                var v_mid = validate_and_record_accepted(
+                    y_dense, False, True, mid_stage_margins
+                )
                 if not v_mid[0]:
                     seg_faulted = True
                     break
@@ -2806,73 +2826,163 @@ def _solve_diurnal_core(
                             fc = _dense_eval_scalar(Y_H_1, gc, h_used, y_cur, k0, k2, k3, k4, k5, k6)
                     var u_star = 0.5 * (ga + gb)
                     _dense_eval_state(u_star, h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense)
-                    var v_star = validate_and_record_accepted(y_dense, False, False)
+                    var v_star = validate_and_record_accepted(
+                        y_dense, False, False, tmp_stage_margins
+                    )
                     if not v_star[0]:
                         seg_faulted = True
                         break
 
-                # Golden-section Stage-1 shifting-salinity scaling margin minimum refinement
-                var m1_prev = stage_scaling_margin_k(t_prev_state, s_prev_state, True)
-                var m1_mid = stage_scaling_margin_k(t_mid_s, s_mid_s, True)
-                var m1_end = stage_scaling_margin_k(t_end_s, s_end_s, True)
-                if (
-                    abs(s_end_s - s_prev_state) > 1.0e-9
-                    and min(m1_prev, min(m1_mid, m1_end)) < 5.0
-                    and m1_mid < min(m1_prev, m1_end)
-                ):
-                    def eval_neg_margin1(
-                        u_q: Float64,
-                    ) {
-                        imm h_used,
-                        imm m_1,
-                        imm t_mid_s,
-                        imm y_cur,
-                        imm k0,
-                        imm k2,
-                        imm k3,
-                        imm k4,
-                        imm k5,
-                        imm k6,
-                    } -> Float64:
-                        var ms_q = _dense_eval_scalar(
-                            Y_M_SALT_1, u_q, h_used, y_cur, k0, k2, k3, k4, k5, k6
-                        )
-                        var h1_q = _dense_eval_scalar(
-                            Y_H_1, u_q, h_used, y_cur, k0, k2, k3, k4, k5, k6
-                        )
-                        var rq = _recover_stage1_state(ms_q, h1_q, m_1, t_mid_s, True)
-                        if not rq[0]:
-                            return 1.0e6
-                        return -stage_scaling_margin_k(rq[1], max(0.0, rq[2]), True)
-
-                    var ma: Float64 = 0.0
-                    var mb: Float64 = 1.0
-                    var mc = mb - INV_PHI * (mb - ma)
-                    var md = ma + INV_PHI * (mb - ma)
-                    var fmc = eval_neg_margin1(mc)
-                    var fmd = eval_neg_margin1(md)
-                    for _ in range(26):
-                        if fmc < fmd:
-                            ma = mc
-                            mc = md
-                            fmc = fmd
-                            md = ma + INV_PHI * (mb - ma)
-                            fmd = eval_neg_margin1(md)
-                        else:
-                            mb = md
-                            md = mc
-                            fmd = fmc
-                            mc = mb - INV_PHI * (mb - ma)
-                            fmc = eval_neg_margin1(mc)
-                    var u_mstar = 0.5 * (ma + mb)
-                    _dense_eval_state(u_mstar, h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense)
-                    var v_mstar = validate_and_record_accepted(y_dense, False, False)
-                    if not v_mstar[0]:
-                        seg_faulted = True
+                # Multi-stage (1..N) 9-point octile + golden-section scaling margin trough search
+                # Captures off-midpoint & downstream-stage dips without requiring m_mid < min(m_prev, m_end).
+                var needs_trough_scan = False
+                var sal_or_cool = (
+                    dh1_prev <= 0.0
+                    or dh1_next <= 0.0
+                    or abs(s_end_s - s_prev_state) > 1.0e-9 * max(1.0, s_prev_state)
+                )
+                for i in range(n_stages):
+                    var mp = prev_stage_margins[i]
+                    var mm = mid_stage_margins[i]
+                    var me = end_stage_margins[i]
+                    var m_min3 = min(mp, min(mm, me))
+                    if m_min3 >= 1.0e200:
+                        continue
+                    var near_min = (m_min3 <= traj_stage_min_margin[i] + 1.0) or (m_min3 <= 4.0)
+                    if not near_min:
+                        continue
+                    if mp >= 1.0e200 or mm >= 1.0e200 or me >= 1.0e200:
+                        needs_trough_scan = True
+                        break
+                    var curv = mp - 2.0 * mm + me
+                    var interior_vertex = (mm < min(mp, me)) or (
+                        curv > -1.0e-6 and abs(me - mp) <= 3.0 * max(curv, 0.0) + 1.0e-6
+                    )
+                    if interior_vertex or (m_min3 <= 4.0 and (sal_or_cool or curv > -1.0e-6)):
+                        needs_trough_scan = True
                         break
 
-                # Boundary-proximity interior scan
-                if (
+                var scanned_octiles = False
+                if needs_trough_scan:
+                    scanned_octiles = True
+                    for i in range(n_stages):
+                        octile_margins[0 * MAX_STAGES + i] = prev_stage_margins[i]
+                        octile_margins[4 * MAX_STAGES + i] = mid_stage_margins[i]
+                        octile_margins[8 * MAX_STAGES + i] = end_stage_margins[i]
+
+                    var oct_idxs = [1, 2, 3, 5, 6, 7]
+                    for oi in range(6):
+                        var q = oct_idxs[oi]
+                        var u_q = 0.125 * Float64(q)
+                        _dense_eval_state(u_q, h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense)
+                        var v_oct = validate_and_record_accepted(
+                            y_dense, False, False, tmp_stage_margins
+                        )
+                        if not v_oct[0]:
+                            seg_faulted = True
+                            break
+                        for i in range(n_stages):
+                            octile_margins[q * MAX_STAGES + i] = tmp_stage_margins[i]
+                    if seg_faulted:
+                        break
+
+                    # Per-stage 24-iter golden-section minimization on bracket [u_{q-1}, u_{q+1}]
+                    for stg_i in range(n_stages):
+                        var q_best = 0
+                        var m_best = octile_margins[0 * MAX_STAGES + stg_i]
+                        for q in range(1, 9):
+                            var mq = octile_margins[q * MAX_STAGES + stg_i]
+                            if mq < m_best:
+                                m_best = mq
+                                q_best = q
+                        if m_best >= 1.0e200:
+                            continue
+                        if m_best > traj_stage_min_margin[stg_i] + 0.25:
+                            continue
+
+                        var q_lo = q_best - 1 if q_best > 0 else 0
+                        var q_hi = q_best + 1 if q_best < 8 else 8
+                        var ma = 0.125 * Float64(q_lo)
+                        var mb = 0.125 * Float64(q_hi)
+
+                        def eval_stage_margin_dense(
+                            u_q: Float64,
+                        ) {
+                            imm stg_i,
+                            imm n_stages,
+                            imm ua_wall,
+                            imm ua_hull,
+                            imm t_sea,
+                            imm s_sea,
+                            imm r_w,
+                            imm h_used,
+                            imm m_1,
+                            imm t_mid_s,
+                            imm y_cur,
+                            imm k0,
+                            imm k2,
+                            imm k3,
+                            imm k4,
+                            imm k5,
+                            imm k6,
+                            imm warm,
+                            mut cas_opt_buf,
+                        } -> Float64:
+                            var ms_q = _dense_eval_scalar(
+                                Y_M_SALT_1, u_q, h_used, y_cur, k0, k2, k3, k4, k5, k6
+                            )
+                            var h1_q = _dense_eval_scalar(
+                                Y_H_1, u_q, h_used, y_cur, k0, k2, k3, k4, k5, k6
+                            )
+                            var rq = _recover_stage1_state(ms_q, h1_q, m_1, t_mid_s, True)
+                            if not rq[0]:
+                                return 1.0e6
+                            var tk1_q = rq[1]
+                            var s1_q = max(0.0, rq[2])
+                            if stg_i == 0:
+                                return stage_scaling_margin_k(tk1_q, s1_q, True)
+                            solve_med_cascade_inplace(
+                                cas_opt_buf, tk1_q, s1_q, n_stages, ua_wall, ua_hull,
+                                t_sea, s_sea, r_w, warm, True,
+                            )
+                            if cas_opt_buf.status != STATUS_OK:
+                                return 1.0e6
+                            return stage_scaling_margin_k(
+                                cas_opt_buf.t_k[stg_i], cas_opt_buf.s[stg_i], False
+                            )
+
+                        var mc = mb - INV_PHI * (mb - ma)
+                        var md = ma + INV_PHI * (mb - ma)
+                        var fmc = eval_stage_margin_dense(mc)
+                        var fmd = eval_stage_margin_dense(md)
+                        for _ in range(24):
+                            if fmc > fmd:
+                                ma = mc
+                                mc = md
+                                fmc = fmd
+                                md = ma + INV_PHI * (mb - ma)
+                                fmd = eval_stage_margin_dense(md)
+                            else:
+                                mb = md
+                                md = mc
+                                fmd = fmc
+                                mc = mb - INV_PHI * (mb - ma)
+                                fmc = eval_stage_margin_dense(mc)
+                        var u_mstar = 0.5 * (ma + mb)
+                        _dense_eval_state(
+                            u_mstar, h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense
+                        )
+                        var v_mstar = validate_and_record_accepted(
+                            y_dense, False, False, tmp_stage_margins
+                        )
+                        if not v_mstar[0]:
+                            seg_faulted = True
+                            break
+                    if seg_faulted:
+                        break
+
+                # Boundary-proximity interior scan (skip if octiles already validated)
+                if not scanned_octiles and (
                     _near_domain_boundary(t_prev_state, s_prev_state)
                     or _near_domain_boundary(t_mid_s, s_mid_s)
                     or _near_domain_boundary(t_end_s, s_end_s)
@@ -2882,16 +2992,19 @@ def _solve_diurnal_core(
                         _dense_eval_state(
                             fracs[fi], h_used, y_cur, k0, k2, k3, k4, k5, k6, y_dense
                         )
-                        var v_in = validate_and_record_accepted(y_dense, False, False)
+                        var v_in = validate_and_record_accepted(
+                            y_dense, False, False, tmp_stage_margins
+                        )
                         if not v_in[0]:
                             seg_faulted = True
                             break
                     if seg_faulted:
                         break
 
-                # Commit accepted step (FSAL: k0 <- k6)
+                # Commit accepted step (FSAL: k0 <- k6; carry endpoint margins)
                 y_cur = y_new.copy()
                 k0 = k6.copy()
+                prev_stage_margins = end_stage_margins.copy()
                 t_cur = t_end_s
                 s_cur = s_end_s
                 t_sub += h_used
@@ -3161,11 +3274,11 @@ def _run_sweep_worker(ctx_ptr: ImmPointer[SweepWorkerContext, _]):
             False, dummy_tel, sweep_max_substep, 1.0e-7, 1.0e-9,
         )
 
-        # Borderline scaling-threshold refinement around 0.0 K (CRITICAL/WARNING)
-        # and 3.0 K (WARNING/SAFE) to prevent coarse categorical misclassification.
+        # Borderline scaling-threshold refinement (+/-0.15 K around 0.0 K and 3.0 K)
+        # matching solve_diurnal_med_mojo to prevent categorical misclassification.
         if m.status_code != STATUS_INFEASIBLE and (
-            abs(m.min_scaling_margin_k) <= 0.10
-            or abs(m.min_scaling_margin_k - 3.0) <= 0.10
+            abs(m.min_scaling_margin_k) <= 0.15
+            or abs(m.min_scaling_margin_k - 3.0) <= 0.15
         ):
             m = _solve_diurnal_core(
                 lp_ptr, time_ptr, dni_ptr, dhi_ptr, zen_ptr, num_steps, sin_ptr,
@@ -3563,6 +3676,26 @@ def solve_diurnal_med_mojo(
         1.0e-7,
         1.0e-9,
     )
+
+    # Consistent borderline scaling-threshold refinement (+/-0.15 K around 0.0 K & 3.0 K)
+    if metrics.status_code != STATUS_INFEASIBLE and (
+        abs(metrics.min_scaling_margin_k) <= 0.15
+        or abs(metrics.min_scaling_margin_k - 3.0) <= 0.15
+    ):
+        metrics = _solve_diurnal_core(
+            p_ptr,
+            t_ptr,
+            dni_ptr,
+            dhi_ptr,
+            zen_ptr,
+            num_steps,
+            sin_phases.unsafe_ptr(),
+            True,
+            out_untracked,
+            0.25,
+            1.0e-9,
+            1.0e-11,
+        )
 
     # Pin owning handles past all raw pointer writes
     _ = sin_phases

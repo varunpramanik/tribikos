@@ -390,8 +390,24 @@ def test_mojo_high_pitch_tracking_reversal() -> None:
 
 
 def test_mojo_astra_zero_margin_scaling_boundary_single_and_sweep() -> None:
-    """Verify single & sweep Mojo kernels both catch -0.008135 K (<0 CRITICAL) on dt=60s forcing."""
-    cfg_zm = SimulationConfig(
+    """Verify all 4 Astra scaling-boundary ramps across Python/Mojo detail, 0.025s grid & sweeps."""
+
+    def _alert_label(margin_k: float) -> str:
+        if margin_k < 0.0:
+            return "critical"
+        if margin_k <= 3.0:
+            return "warning"
+        return "safe"
+
+    # Independent DOP853 direct-(T, s) references verified to < 6e-8 K step-cap stability
+    astra_cases: tuple[tuple[int, float, float, float, float, str, int], ...] = (
+        (1, 0.055, 1170.0, 60.0, -0.008135482, "critical", 0),
+        (1, 0.055, 1169.9, 60.0, -0.001395994, "critical", 0),
+        (1, 0.055, 1053.6, 73.0, +2.992635719, "warning", 0),
+        (2, 0.050, 1005.0, 75.0, -0.038742611, "critical", 1),
+    )
+
+    base_cfg = SimulationConfig(
         aperture_area_m2=25.0,
         concentration_ratio=3.0,
         n_stages=1,
@@ -409,34 +425,70 @@ def test_mojo_astra_zero_margin_scaling_boundary_single_and_sweep() -> None:
         t_amb_k=280.0,
         s_sea_kg_kg=0.055,
         hs_m=0.0,
-    )
-    forcing_60 = DiurnalForcing(
-        time_s=np.array([0.0, 60.0], dtype=_F8_LE),
-        dni_w_m2=np.array([1170.0, 0.0], dtype=_F8_LE),
-        dhi_w_m2=np.zeros(2, dtype=_F8_LE),
-        solar_zenith_rad=np.zeros(2, dtype=_F8_LE),
+        recovery_ratio=0.45,
     )
 
-    dop853_ref_margin = -0.008135
-    r_single = solve_diurnal_med_mojo(cfg_zm, forcing=forcing_60)
-    grid_1w = sweep_tradespace_2d_mojo(
-        cfg_zm, stages=[1], concentrations=[3.0], forcing=forcing_60, num_workers=1
-    )
-    grid_2w = sweep_tradespace_2d_mojo(
-        cfg_zm, stages=[1], concentrations=[3.0], forcing=forcing_60, num_workers=2
-    )
+    for n_s, s_sea, q_dni, dur_s, dop853_ref, expected_cat, critical_stage_idx in astra_cases:
+        cfg = base_cfg.model_copy(update={"n_stages": n_s, "s_sea_kg_kg": s_sea})
+        f_coarse = DiurnalForcing(
+            time_s=np.array([0.0, dur_s], dtype=_F8_LE),
+            dni_w_m2=np.array([q_dni, 0.0], dtype=_F8_LE),
+            dhi_w_m2=np.zeros(2, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(2, dtype=_F8_LE),
+        )
+        n_fine = int(dur_s * 40.0) + 1
+        t_fine = np.linspace(0.0, dur_s, n_fine, dtype=_F8_LE)
+        f_fine = DiurnalForcing(
+            time_s=t_fine,
+            dni_w_m2=(q_dni * (1.0 - t_fine / dur_s)).astype(_F8_LE),
+            dhi_w_m2=np.zeros(n_fine, dtype=_F8_LE),
+            solar_zenith_rad=np.zeros(n_fine, dtype=_F8_LE),
+        )
 
-    margin_single = r_single.summary.min_scaling_margin_k
-    margin_sweep = float(grid_1w[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K), 0, 0])
-    assert r_single.summary.solver_status_code is SolverStatusCode.OK
-    assert margin_single < 0.0
-    assert margin_sweep < 0.0
-    assert abs(margin_single - dop853_ref_margin) < 1.0e-4
-    assert abs(margin_sweep - dop853_ref_margin) < 1.0e-4
-    assert np.allclose(grid_1w, grid_2w, rtol=0.0, atol=1.0e-12)
+        r_py = solve_diurnal_med_python(cfg, forcing=f_coarse)
+        r_mj = solve_diurnal_med_mojo(cfg, forcing=f_coarse)
+        r_fine = solve_diurnal_med_mojo(cfg, forcing=f_fine)
+        g_py = sweep_tradespace_2d_python(cfg, [n_s], [3.0], forcing=f_coarse)
+        g_1w = sweep_tradespace_2d_mojo(cfg, [1, 2], [3.0], forcing=f_coarse, num_workers=1)
+        g_2w = sweep_tradespace_2d_mojo(cfg, [1, 2], [3.0], forcing=f_coarse, num_workers=2)
+
+        assert r_py.summary.solver_status_code is SolverStatusCode.OK
+        assert r_mj.summary.solver_status_code is SolverStatusCode.OK
+        assert r_fine.summary.solver_status_code is SolverStatusCode.OK
+        assert float(g_py[int(SweepPlaneIdx.CELL_STATUS_CODE), 0, 0]) == 0.0
+        assert float(g_1w[int(SweepPlaneIdx.CELL_STATUS_CODE), n_s - 1, 0]) == 0.0
+        assert np.allclose(g_1w, g_2w, rtol=0.0, atol=1.0e-12)
+
+        margins = {
+            "python_detail": r_py.summary.min_scaling_margin_k,
+            "python_sweep": float(g_py[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K), 0, 0]),
+            "mojo_detail": r_mj.summary.min_scaling_margin_k,
+            "mojo_0.025s_grid": r_fine.summary.min_scaling_margin_k,
+            "mojo_sweep_1w": float(g_1w[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K), n_s - 1, 0]),
+            "mojo_sweep_2w": float(g_2w[int(SweepPlaneIdx.MIN_SCALING_MARGIN_K), n_s - 1, 0]),
+        }
+        for path_name, margin_val in margins.items():
+            assert _alert_label(margin_val) == expected_cat, (
+                f"Case (N={n_s}, DNI={q_dni}) path={path_name} margin={margin_val:+.9f} K"
+            )
+            delta_k = abs(margin_val - dop853_ref)
+            assert delta_k < 1.0e-5, (
+                f"Case (N={n_s}, DNI={q_dni}) path={path_name} delta={delta_k:.3e} K"
+            )
+
+        # Verify stage-profile consistency (especially downstream Stage 2 on N=2, DNI=1005 W/m^2)
+        assert r_py.stage_profiles[critical_stage_idx].min_scaling_margin_k == pytest.approx(
+            r_py.summary.min_scaling_margin_k, abs=1.0e-12
+        )
+        assert r_mj.stage_profiles[critical_stage_idx].min_scaling_margin_k == pytest.approx(
+            r_mj.summary.min_scaling_margin_k, abs=1.0e-12
+        )
+        assert r_mj.stage_profiles[critical_stage_idx].min_scaling_margin_k == pytest.approx(
+            dop853_ref, abs=1.0e-5
+        )
 
     # Astra's 2-stage 1,400 W/m^2 high-salinity pulse
-    cfg_2s = cfg_zm.model_copy(update={"n_stages": 2})
+    cfg_2s = base_cfg.model_copy(update={"n_stages": 2, "s_sea_kg_kg": 0.055})
     forcing_1400 = DiurnalForcing(
         time_s=np.array([0.0, 60.0], dtype=_F8_LE),
         dni_w_m2=np.array([1400.0, 0.0], dtype=_F8_LE),
@@ -847,8 +899,8 @@ def test_entry_guards_diurnal_and_sweep_zero_partial_writes() -> None:
 # ===========================================================================
 # 7. Kaby Lake Wall-Clock Speedup Benchmark
 # ===========================================================================
-def test_kaby_lake_wall_clock_speedup_and_subsecond_180cell_sweep() -> None:
-    """Assert >10x native diurnal speedup and sub-second 180-cell 2-core sweep."""
+def test_kaby_lake_wall_clock_speedup_and_2worker_180cell_sweep() -> None:
+    """Assert >10x native diurnal speedup and <3.0s exact knot-to-knot 180-cell 2-worker sweep."""
     cfg_sd = get_preset("san_diego_clear_summer")
     forcing = generate_diurnal_forcing(cfg_sd, dt_s=60.0)
 

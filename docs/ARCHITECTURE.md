@@ -16,7 +16,9 @@ Tribikos/
 ├── Makefile                      # Serialized Kaby Lake build/lint/test orchestration
 ├── pyproject.toml / uv.lock      # uv-managed Python 3.11+ & Mojo 1.3+ package config
 ├── docs/
-│   └── ARCHITECTURE.md           # This architectural specification (M1)
+│   ├── ARCHITECTURE.md           # This architectural specification (M1)
+│   └── benchmarks/               # Hardware benchmark & parity reports (M2.5+)
+│       └── m2_5_mojo_avx2_benchmarks.md
 ├── src/
 │   ├── tribikos/
 │   │   ├── __init__.py           # Package version, authorship, PHYSICAL_CORES_DEFAULT=2
