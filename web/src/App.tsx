@@ -1,0 +1,452 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiError,
+  deleteRom,
+  fetchHealth,
+  fetchPresets,
+  postRom,
+  postSimulate,
+  postSweep,
+} from "./api/client";
+import { BuoySchematic } from "./components/BuoySchematic";
+import { ControlRail } from "./components/ControlRail";
+import { TelemetryDeck, type TelemetryTabId } from "./components/TelemetryDeck";
+import { TopHeader, type BenchmarkSnapshot } from "./components/TopHeader";
+import { WavePitchExplainerModal } from "./components/WavePitchExplainerModal";
+import type {
+  ActiveROMSummary,
+  EngineName,
+  HealthResponse,
+  HydrodynamicROM,
+  PresetItem,
+  SimulateResponse,
+  SimulationConfig,
+  SweepResponse,
+} from "./types/api";
+import { configMatchesPreset } from "./utils/format";
+
+const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
+  aperture_area_m2: 2.0,
+  concentration_ratio: 5.0,
+  n_stages: 6,
+  u_wall_w_m2_k: 5200.0,
+  a_wall_m2: 0.02,
+  u_hull_0_w_m2_k: 2500.0,
+  k_wave_hull: 1200.0,
+  u_hull_override_w_m2_k: null,
+  a_hull_m2: 0.05,
+  t_sea_k: 293.15,
+  s_sea_kg_kg: 0.035,
+  t_amb_k: 293.15,
+  recovery_ratio: 0.45,
+  holdup_mass_1_kg: 12.0,
+  u_win_w_m2_k: 6.0,
+  ua_shell_w_k: 0.8,
+  tau_clean: 0.92,
+  tau_spray: 0.95,
+  alpha_vol: 0.96,
+  sigma_beam_rad: 0.02,
+  hs_m: 0.8,
+  tp_s: 9.0,
+  damping_zeta: 0.35,
+  t_n_pitch_s: 14.0,
+  theta_max_override_rad: null,
+  optical_tracking_mode: 0,
+  latitude_deg: 32.7157,
+  day_of_year: 172,
+  peak_dni_w_m2: 950.0,
+  peak_dhi_w_m2: 110.0,
+};
+
+function sweepFingerprint(cfg: SimulationConfig, romSummary: ActiveROMSummary | null): string {
+  const { n_stages: _n, concentration_ratio: _c, ...rest } = cfg;
+  return JSON.stringify({ rest, rom: romSummary });
+}
+
+export default function App() {
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [presets, setPresets] = useState<PresetItem[]>([]);
+  const [config, setConfig] = useState<SimulationConfig>(DEFAULT_FALLBACK_CONFIG);
+  const [engine, setEngine] = useState<EngineName>("mojo");
+  const [initialized, setInitialized] = useState(false);
+
+  // Simulation state
+  const [simulation, setSimulation] = useState<SimulateResponse | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSlowSolve, setIsSlowSolve] = useState(false);
+  const [apiError, setApiError] = useState<{ status: number; detail: string } | null>(null);
+
+  // Benchmark Both state
+  const [isBenchmarking, setIsBenchmarking] = useState(false);
+  const [benchmark, setBenchmark] = useState<BenchmarkSnapshot | null>(null);
+
+  // ROM state
+  const [activeRom, setActiveRom] = useState<ActiveROMSummary | null>(null);
+  const [romBusy, setRomBusy] = useState(false);
+  const [romError, setRomError] = useState<string | null>(null);
+  const [romRevision, setRomRevision] = useState(0);
+
+  // Telemetry tab & 2D Sweep state
+  const [activeTab, setActiveTab] = useState<TelemetryTabId>("diurnal");
+  const [sweep, setSweep] = useState<SweepResponse | null>(null);
+  const [sweepFingerprintVal, setSweepFingerprintVal] = useState<string | null>(null);
+  const [sweepLoading, setSweepLoading] = useState(false);
+  const [sweepError, setSweepError] = useState<string | null>(null);
+
+  // Explainer <dialog> modal state
+  const [explainerOpen, setExplainerOpen] = useState(false);
+
+  // Request cancellation & monotonic ID guards
+  const simAbortRef = useRef<AbortController | null>(null);
+  const simReqIdRef = useRef(0);
+  const sweepAbortRef = useRef<AbortController | null>(null);
+  const sweepReqIdRef = useRef(0);
+  const benchReqIdRef = useRef(0);
+  const autoSweepTriggeredForRef = useRef<string | null>(null);
+
+  // 1. Bootstrap health & presets on mount
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const [h, p] = await Promise.all([
+          fetchHealth(controller.signal),
+          fetchPresets(controller.signal),
+        ]);
+        if (controller.signal.aborted) return;
+        setHealth(h);
+        setEngine(h.default_engine);
+        setActiveRom(h.active_rom);
+        setPresets(p.presets);
+        if (p.presets[0]) {
+          setConfig(p.presets[0].config);
+        }
+        setInitialized(true);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const detail =
+          err instanceof ApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : "Failed to contact Tribikos API";
+        setApiError({ status: err instanceof ApiError ? err.status : 0, detail });
+        setInitialized(true);
+      }
+    })();
+
+    return () => controller.abort();
+  }, []);
+
+  // Determine whether current config matches one of the 4 frozen presets
+  const activePresetId = useMemo(() => {
+    for (const preset of presets) {
+      if (
+        configMatchesPreset(
+          config as unknown as Record<string, unknown>,
+          preset.config as unknown as Record<string, unknown>,
+        )
+      ) {
+        return preset.id;
+      }
+    }
+    return null;
+  }, [config, presets]);
+
+  // 2. Debounced /api/simulate with AbortController + monotonic reqId + 500ms slow-solve timer
+  useEffect(() => {
+    if (!initialized) return;
+
+    const debounceTimer = window.setTimeout(() => {
+      simAbortRef.current?.abort();
+      const controller = new AbortController();
+      simAbortRef.current = controller;
+      const reqId = ++simReqIdRef.current;
+
+      setIsLoading(true);
+      setIsSlowSolve(false);
+      const slowTimer = window.setTimeout(() => {
+        if (simReqIdRef.current === reqId) {
+          setIsSlowSolve(true);
+        }
+      }, 500);
+
+      void postSimulate({ config, engine }, controller.signal)
+        .then((res) => {
+          if (simReqIdRef.current !== reqId) return;
+          window.clearTimeout(slowTimer);
+          setSimulation(res);
+          setActiveRom(res.optics_wave.active_rom_summary);
+          setApiError(null);
+          setIsLoading(false);
+          setIsSlowSolve(false);
+        })
+        .catch((err: unknown) => {
+          window.clearTimeout(slowTimer);
+          if (controller.signal.aborted || simReqIdRef.current !== reqId) return;
+          if (err instanceof ApiError) {
+            setApiError({ status: err.status, detail: err.detail });
+          } else {
+            setApiError({
+              status: 0,
+              detail: err instanceof Error ? err.message : "Network error",
+            });
+          }
+          setIsLoading(false);
+          setIsSlowSolve(false);
+        });
+    }, 220);
+
+    return () => {
+      window.clearTimeout(debounceTimer);
+    };
+  }, [config, engine, romRevision, initialized]);
+
+  // Invalidate cached speedup badge whenever config or ROM changes
+  useEffect(() => {
+    benchReqIdRef.current += 1;
+    setBenchmark(null);
+  }, [config, romRevision]);
+
+  const currentSweepFp = useMemo(
+    () => sweepFingerprint(config, activeRom),
+    [config, activeRom],
+  );
+  const sweepStale = sweepFingerprintVal !== null && sweepFingerprintVal !== currentSweepFp;
+
+  // 3. On-demand 2D Trade-Space Sweep
+  const runSweep = useCallback(
+    (opts?: { engineOverride?: EngineName; compact?: boolean }) => {
+      sweepAbortRef.current?.abort();
+      const controller = new AbortController();
+      sweepAbortRef.current = controller;
+      const reqId = ++sweepReqIdRef.current;
+
+      const targetEngine = opts?.engineOverride ?? engine;
+      const stages = opts?.compact ? [1, 4, 8, 12] : undefined;
+      const concentrations = opts?.compact ? [1, 4, 8, 12, 15] : undefined;
+
+      setSweepLoading(true);
+      setSweepError(null);
+
+      void postSweep(
+        {
+          config,
+          engine: targetEngine,
+          stages,
+          concentrations,
+          num_workers: health?.physical_cores_default ?? 2,
+        },
+        controller.signal,
+      )
+        .then((res) => {
+          if (sweepReqIdRef.current !== reqId) return;
+          setSweep(res);
+          setSweepFingerprintVal(sweepFingerprint(config, res.active_rom_summary));
+          setSweepLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || sweepReqIdRef.current !== reqId) return;
+          setSweepError(
+            err instanceof ApiError
+              ? `HTTP ${err.status}: ${err.detail}`
+              : err instanceof Error
+                ? err.message
+                : "Sweep failed",
+          );
+          setSweepLoading(false);
+        });
+    },
+    [config, engine, health?.physical_cores_default],
+  );
+
+  // Auto-trigger sweep ONCE when Tab 3 opens on a preset in mojo mode (never on slider drag)
+  useEffect(() => {
+    if (
+      activeTab === "exergy" &&
+      initialized &&
+      engine === "mojo" &&
+      (health?.mojo_available ?? true) &&
+      activePresetId !== null &&
+      !sweepLoading &&
+      autoSweepTriggeredForRef.current !== `${activePresetId}:${currentSweepFp}`
+    ) {
+      autoSweepTriggeredForRef.current = `${activePresetId}:${currentSweepFp}`;
+      runSweep();
+    }
+  }, [
+    activeTab,
+    initialized,
+    engine,
+    health?.mojo_available,
+    activePresetId,
+    currentSweepFp,
+    sweepLoading,
+    runSweep,
+  ]);
+
+  // 4. Benchmark Both (Mojo AVX2 vs Python SciPy on active config)
+  const handleBenchmarkBoth = useCallback(() => {
+    if (isBenchmarking) return;
+    const reqId = ++benchReqIdRef.current;
+    setIsBenchmarking(true);
+    setApiError(null);
+
+    void (async () => {
+      try {
+        const mj = await postSimulate({ config, engine: "mojo" });
+        const py = await postSimulate({ config, engine: "python" });
+        if (benchReqIdRef.current !== reqId) return;
+        const speedup = py.solve_time_ms / Math.max(mj.solve_time_ms, 1e-6);
+        setBenchmark({
+          mojoMs: mj.solve_time_ms,
+          pythonMs: py.solve_time_ms,
+          speedup,
+        });
+        // Keep active engine response synchronized in UI
+        setSimulation(engine === "mojo" ? mj : py);
+      } catch (err) {
+        if (benchReqIdRef.current !== reqId) return;
+        if (err instanceof ApiError) {
+          setApiError({ status: err.status, detail: err.detail });
+        } else {
+          setApiError({
+            status: 0,
+            detail: err instanceof Error ? err.message : "Benchmark failed",
+          });
+        }
+      } finally {
+        if (benchReqIdRef.current === reqId) {
+          setIsBenchmarking(false);
+        }
+      }
+    })();
+  }, [config, engine, isBenchmarking]);
+
+  // 5. ROM upload & reset
+  const handleUploadRom = useCallback(async (rom: HydrodynamicROM) => {
+    setRomBusy(true);
+    setRomError(null);
+    try {
+      const resp = await postRom(rom);
+      setActiveRom(resp.summary);
+      setRomRevision((r) => r + 1);
+    } catch (err) {
+      setRomError(
+        err instanceof ApiError
+          ? `HTTP ${err.status}: ${err.detail}`
+          : err instanceof Error
+            ? err.message
+            : "ROM upload failed",
+      );
+    } finally {
+      setRomBusy(false);
+    }
+  }, []);
+
+  const handleResetRom = useCallback(async () => {
+    setRomBusy(true);
+    setRomError(null);
+    try {
+      await deleteRom();
+      setActiveRom(null);
+      setRomRevision((r) => r + 1);
+    } catch (err) {
+      setRomError(err instanceof Error ? err.message : "ROM reset failed");
+    } finally {
+      setRomBusy(false);
+    }
+  }, []);
+
+  const handlePatchConfig = useCallback((patch: Partial<SimulationConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleSelectPreset = useCallback((preset: PresetItem) => {
+    setConfig(preset.config);
+  }, []);
+
+  const handleSelectOperatingPoint = useCallback((nStages: number, concRatio: number) => {
+    setConfig((prev) => ({
+      ...prev,
+      n_stages: nStages,
+      concentration_ratio: concRatio,
+    }));
+  }, []);
+
+  const currentBuoyAngles = useMemo(
+    () => ({
+      thetaMaxDeg: simulation?.optics_wave.theta_max_deg ?? 10,
+      tpS: config.tp_s,
+      acceptHalfDeg: simulation?.optics_wave.theta_accept_deg ?? 11.5,
+    }),
+    [simulation?.optics_wave.theta_max_deg, simulation?.optics_wave.theta_accept_deg, config.tp_s],
+  );
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]">
+      {/* Zone 1: Top Header & Primary KPI Strip */}
+      <TopHeader
+        health={health}
+        engine={engine}
+        onEngineChange={setEngine}
+        presets={presets}
+        activePresetId={activePresetId}
+        onSelectPreset={handleSelectPreset}
+        simulation={simulation}
+        isLoading={isLoading}
+        isSlowSolve={isSlowSolve}
+        isBenchmarking={isBenchmarking}
+        benchmark={benchmark}
+        onBenchmarkBoth={handleBenchmarkBoth}
+        onOpenExplainer={() => setExplainerOpen(true)}
+        apiError={apiError}
+      />
+
+      {/* Zones 2, 3 & 4: Responsive 3-Column Engineering Workbench */}
+      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[292px_1fr] min-h-0">
+        {/* Zone 2: Left Control Rail */}
+        <ControlRail
+          config={config}
+          onPatchConfig={handlePatchConfig}
+          activeRom={activeRom}
+          romBusy={romBusy}
+          romError={romError}
+          onUploadRom={handleUploadRom}
+          onResetRom={handleResetRom}
+        />
+
+        {/* Zone 3 + Zone 4 inside semantic <main> landmark */}
+        <main className="grid grid-cols-1 lg:grid-cols-[minmax(300px,372px)_1fr] min-h-0 min-w-0">
+          {/* Zone 3: Center Interactive Buoy Schematic */}
+          <BuoySchematic
+            simulation={simulation}
+            onOpenExplainer={() => setExplainerOpen(true)}
+          />
+
+          {/* Zone 4: Right Telemetry Deck (3 Accessible Tabs) */}
+          <TelemetryDeck
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            simulation={simulation}
+            engine={engine}
+            mojoAvailable={health?.mojo_available ?? true}
+            sweep={sweep}
+            sweepLoading={sweepLoading}
+            sweepStale={sweepStale}
+            sweepError={sweepError}
+            onRunSweep={runSweep}
+            onSelectOperatingPoint={handleSelectOperatingPoint}
+          />
+        </main>
+      </div>
+
+      {/* Mandatory Interactive Wave-Pitch Explainer Modal (<dialog>) */}
+      <WavePitchExplainerModal
+        open={explainerOpen}
+        onClose={() => setExplainerOpen(false)}
+        currentBuoyAngles={currentBuoyAngles}
+      />
+    </div>
+  );
+}

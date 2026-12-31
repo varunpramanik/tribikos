@@ -1,0 +1,253 @@
+export type EngineName = "mojo" | "python";
+
+export type ScalingStatus = "SAFE" | "WARNING" | "CRITICAL_GYPSUM_SCALE";
+
+export type SolverStatusLabel =
+  | "INFEASIBLE_OR_NONCONVERGED"
+  | "OK"
+  | "DORMANT_OR_BPE_CHOKED";
+
+export type OpticalTrackingMode = 0 | 1;
+
+export const RHO_DISTILLATE_REF_KG_M3 = 998.2336;
+export const T_REF_K = 273.15;
+export const U_WALL_FILMWISE_W_M2_K = 2200.0;
+export const U_WALL_DROPWISE_W_M2_K = 5200.0;
+
+export interface ActiveROMSummary {
+  format_version: number;
+  description: string;
+  t_n_pitch_s: number;
+  damping_zeta: number;
+  period_min_s: number;
+  period_max_s: number;
+  num_points: number;
+}
+
+export interface HydrodynamicROM {
+  format_version: number;
+  description: string;
+  t_n_pitch_s: number;
+  damping_zeta: number;
+  period_grid_s: number[];
+  rao_pitch: number[];
+}
+
+export interface ROMStatusResponse {
+  active: boolean;
+  summary: ActiveROMSummary | null;
+  rom: HydrodynamicROM | null;
+}
+
+export interface HealthResponse {
+  status: "ok";
+  mojo_available: boolean;
+  default_engine: EngineName;
+  physical_cores_default: number;
+  ffi_abi_version: number;
+  version: string;
+  author: string;
+  active_rom: ActiveROMSummary | null;
+}
+
+export interface SimulationConfig {
+  aperture_area_m2: number;
+  concentration_ratio: number;
+  n_stages: number;
+  u_wall_w_m2_k: number;
+  a_wall_m2: number;
+  u_hull_0_w_m2_k: number;
+  k_wave_hull: number;
+  u_hull_override_w_m2_k: number | null;
+  a_hull_m2: number;
+  t_sea_k: number;
+  s_sea_kg_kg: number;
+  t_amb_k: number;
+  recovery_ratio: number;
+  holdup_mass_1_kg: number;
+  u_win_w_m2_k: number;
+  ua_shell_w_k: number;
+  tau_clean: number;
+  tau_spray: number;
+  alpha_vol: number;
+  sigma_beam_rad: number;
+  hs_m: number;
+  tp_s: number;
+  damping_zeta: number;
+  t_n_pitch_s: number;
+  theta_max_override_rad: number | null;
+  optical_tracking_mode: OpticalTrackingMode;
+  latitude_deg: number;
+  day_of_year: number;
+  peak_dni_w_m2: number;
+  peak_dhi_w_m2: number;
+}
+
+export interface PresetItem {
+  id: string;
+  label: string;
+  description: string;
+  config: SimulationConfig;
+}
+
+export interface PresetsResponse {
+  presets: PresetItem[];
+}
+
+export interface SimulationKPIs {
+  m_distillate_total_kg: number;
+  gor: number;
+  t_k_1_peak: number;
+  s_max_kg_kg: number;
+  q_solar_total_j: number;
+  q_loss_1_total_j: number;
+  q_hull_total_j: number;
+  exergy_thermal_in_total_j: number;
+  residual_water_mass: number;
+  residual_salt_mass: number;
+  residual_energy: number;
+  solver_status_code: number;
+  solver_status_label: SolverStatusLabel;
+  ffi_abi_version_echo: number;
+  yield_liters_day: number;
+  specific_yield_l_m2_day: number;
+  specific_thermal_energy_kwh_m3: number | null;
+  t_1_peak_c: number;
+  s_max_g_kg: number;
+  scaling_status: ScalingStatus;
+  run_wide_min_scaling_margin_k: number;
+  sampled_min_scaling_margin_k: number;
+  limiting_stage_index: number;
+  alkaline_scale_advisory: boolean;
+  borderline_refined: boolean;
+}
+
+export interface DiurnalTelemetry {
+  time_s: number[];
+  time_hours: number[];
+  dni_w_m2: number[];
+  dhi_w_m2: number[];
+  solar_zenith_deg: number[];
+  t_1_c: number[];
+  t_crit_stage1_hemi_c: number[];
+  t_crit_alkaline_c: number;
+  s_1_g_kg: number[];
+  distillate_rate_l_hr: number[];
+  q_solar_w: number[];
+  q_loss_1_w: number[];
+  q_hull_w: number[];
+  sampled_min_scaling_margin_k_series: number[];
+  step_status_code: number[];
+}
+
+export interface StageWaterfallItem {
+  stage_index: number;
+  t_k_peak: number;
+  t_c_peak: number;
+  t_v_k_peak: number;
+  t_v_c_peak: number;
+  bpe_peak_k: number;
+  salinity_peak_kg_kg: number;
+  salinity_peak_g_kg: number;
+  t_crit_peak_c: number;
+  run_wide_min_scaling_margin_k: number;
+  stage_scaling_status: ScalingStatus;
+  alkaline_scale_advisory: boolean;
+  m_distillate_kg: number;
+  yield_liters_day: number;
+  q_wall_in_peak_w: number;
+  q_condense_out_peak_w: number;
+  prescribed_area_m2: number;
+  condenser_surface: "interstage_wall" | "hull_condenser";
+  peak_wall_heat_flux_w_m2: number;
+  peak_condense_out_heat_flux_w_m2: number;
+  equiv_area_at_10kw_m2: number;
+}
+
+export interface StageCascadeWaterfall {
+  k_peak: number;
+  t_peak_s: number;
+  t_peak_hours: number;
+  a_wall_m2: number;
+  a_hull_m2: number;
+  u_wall_w_m2_k: number;
+  u_hull_eff_w_m2_k: number;
+  q_hull_peak_w: number;
+  reference_heat_flux_w_m2: number;
+  stages: StageWaterfallItem[];
+}
+
+export interface EnergyExergyBreakdown {
+  e_ap_inc_j: number;
+  e_loss_opt_j: number;
+  q_solar_total_j: number;
+  q_loss_1_total_j: number;
+  q_hull_total_j: number;
+  delta_h_streams_net_j: number;
+  delta_h_1_j: number;
+  exergy_thermal_in_j: number;
+  exergy_loss_1_j: number;
+  w_min_sep_j_kg: number;
+  w_rev_bench_j: number;
+  exergy_unalloc_j: number;
+}
+
+export interface OpticsWaveTelemetry {
+  u_hull_eff_w_m2_k: number;
+  theta_accept_rad: number;
+  theta_accept_deg: number;
+  theta_max_rad: number;
+  theta_max_deg: number;
+  wave_averaged_capture_noon: number;
+  focal_spill_warning: boolean;
+  active_rom_summary: ActiveROMSummary | null;
+}
+
+export interface SimulateRequest {
+  config: SimulationConfig;
+  engine?: EngineName | null;
+  dt_s?: number;
+  duration_s?: number;
+}
+
+export interface SimulateResponse {
+  engine: EngineName;
+  solve_time_ms: number;
+  rho_distillate_ref_kg_m3: number;
+  config: SimulationConfig;
+  kpis: SimulationKPIs;
+  diurnal: DiurnalTelemetry;
+  stage_waterfall: StageCascadeWaterfall;
+  energy_exergy: EnergyExergyBreakdown;
+  optics_wave: OpticsWaveTelemetry;
+}
+
+export interface SweepRequest {
+  config: SimulationConfig;
+  stages?: number[];
+  concentrations?: number[];
+  engine?: EngineName | null;
+  dt_s?: number;
+  duration_s?: number;
+  num_workers?: number;
+}
+
+export interface SweepResponse {
+  engine: EngineName;
+  solve_time_ms: number;
+  num_workers_used: number;
+  grid_cells: number;
+  stages: number[];
+  concentrations: number[];
+  aperture_area_m2: number;
+  rho_distillate_ref_kg_m3: number;
+  m_distillate_kg: number[][];
+  gor: number[][];
+  t_k_1_peak: number[][];
+  min_scaling_margin_k: number[][];
+  cell_status_code: number[][];
+  yield_liters_day: number[][];
+  specific_yield_l_m2_day: number[][];
+  t_1_peak_c: number[][];
+  active_rom_summary: ActiveROMSummary | null;
+}

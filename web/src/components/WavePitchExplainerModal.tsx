@@ -1,0 +1,765 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Compass, Pause, Play, RotateCcw, Sparkles, X } from "lucide-react";
+import {
+  evaluateWavePitchComparison,
+  instantaneousPitchState,
+  type TimeInterval,
+} from "../utils/explainerMath";
+import { SliderField } from "./SliderField";
+
+interface WavePitchExplainerModalProps {
+  open: boolean;
+  onClose: () => void;
+  currentBuoyAngles: {
+    thetaMaxDeg: number;
+    tpS: number;
+    acceptHalfDeg: number;
+  };
+}
+
+interface MiniBuoyProps {
+  title: string;
+  subtitle: string;
+  restAngleDeg: number;
+  pitchDeg: number;
+  sunAngleDeg: number;
+  acceptHalfDeg: number;
+  aligned: boolean;
+  accentHex: string;
+}
+
+function ExplainerBuoySvg({
+  title,
+  subtitle,
+  restAngleDeg,
+  pitchDeg,
+  sunAngleDeg,
+  acceptHalfDeg,
+  aligned,
+  accentHex,
+}: MiniBuoyProps) {
+  const axisAngleDeg = restAngleDeg + pitchDeg;
+  const pivotX = 150;
+  const pivotY = 166;
+  const coneLen = 112;
+  const halfRad = (Math.min(45, acceptHalfDeg) * Math.PI) / 180;
+  const dx = Math.sin(halfRad) * coneLen;
+  const dy = Math.cos(halfRad) * coneLen;
+
+  // Sun vector line from top towards buoy focal point
+  const sunRad = (sunAngleDeg * Math.PI) / 180;
+  const sunLen = 128;
+  const sunX = pivotX + Math.sin(sunRad) * sunLen;
+  const sunY = pivotY - 22 - Math.cos(sunRad) * sunLen;
+
+  return (
+    <div
+      className={`rounded-xl border p-3 transition-colors ${
+        aligned
+          ? "border-amber-400/70 bg-amber-950/20 shadow-[0_0_24px_rgba(251,191,36,0.12)]"
+          : "border-slate-800 bg-slate-950/70"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2 mb-1.5">
+        <div>
+          <h2 className="text-xs font-semibold text-slate-100">{title}</h2>
+          <p className="text-[11px] text-slate-400">{subtitle}</p>
+        </div>
+        <span
+          className={`rounded-full px-2 py-0.5 font-mono-num text-[10px] font-bold uppercase tracking-wider ${
+            aligned
+              ? "border border-amber-400/70 bg-amber-500/25 text-amber-200"
+              : "border border-slate-700 bg-slate-900 text-slate-400"
+          }`}
+        >
+          {aligned ? "ALIGNED" : "OFF-AXIS"}
+        </span>
+      </div>
+
+      <svg
+        role="img"
+        aria-label={`${title}: optical axis at ${axisAngleDeg.toFixed(1)} degrees, Sun at ${sunAngleDeg.toFixed(1)} degrees, currently ${aligned ? "aligned" : "off-axis"}`}
+        viewBox="0 0 300 220"
+        className="w-full h-[205px] select-none"
+      >
+        <rect x="0" y="0" width="300" height="166" rx="8" fill="#070d1c" />
+        <rect x="0" y="166" width="300" height="54" rx="0" fill="#08243d" fillOpacity="0.85" />
+        <line
+          x1="0"
+          y1="166"
+          x2="300"
+          y2="166"
+          stroke="#38bdf8"
+          strokeWidth="1.5"
+          strokeOpacity="0.65"
+        />
+
+        {/* Zenith 0° dashed guide */}
+        <line
+          x1={pivotX}
+          y1="12"
+          x2={pivotX}
+          y2="166"
+          stroke="#475569"
+          strokeWidth="1"
+          strokeDasharray="3 4"
+        />
+        <text x={pivotX - 10} y="20" fill="#64748b" fontSize="9" fontFamily="monospace">
+          0°
+        </text>
+
+        {/* Sun Ray & Orb */}
+        <line
+          x1={sunX}
+          y1={sunY}
+          x2={pivotX}
+          y2={pivotY - 22}
+          stroke="#fbbf24"
+          strokeWidth={aligned ? "2.6" : "1.6"}
+          strokeOpacity={aligned ? "1" : "0.65"}
+          strokeDasharray={aligned ? undefined : "5 4"}
+        />
+        <circle
+          cx={sunX}
+          cy={sunY}
+          r="9"
+          fill="#fbbf24"
+          fillOpacity={aligned ? "1" : "0.8"}
+          stroke="#fef08a"
+          strokeWidth="1.5"
+        />
+        <text
+          x={Math.min(256, sunX + 12)}
+          y={Math.max(16, sunY + 3)}
+          fill="#fde68a"
+          fontSize="9"
+          fontFamily="monospace"
+        >
+          Sun {sunAngleDeg.toFixed(0)}°
+        </text>
+
+        {/* Rocking Buoy Hull (rotates by pitchDeg) */}
+        <g transform={`rotate(${pitchDeg.toFixed(2)}, ${pivotX}, ${pivotY})`}>
+          {/* Spar body */}
+          <rect
+            x={pivotX - 16}
+            y={pivotY - 12}
+            width="32"
+            height="52"
+            rx="5"
+            fill="#1e293b"
+            stroke="#64748b"
+            strokeWidth="1.5"
+          />
+          <rect
+            x={pivotX - 28}
+            y={pivotY - 10}
+            width="56"
+            height="9"
+            rx="4"
+            fill="#334155"
+            stroke="#94a3b8"
+            strokeWidth="1"
+          />
+          {/* Dome mount rotated by restAngleDeg relative to hull */}
+          <g transform={`rotate(${restAngleDeg.toFixed(2)}, ${pivotX}, ${pivotY - 22})`}>
+            {/* Acceptance Cone ±Δ */}
+            <polygon
+              points={`${pivotX},${pivotY - 22} ${(pivotX - dx).toFixed(1)},${(pivotY - 22 - dy).toFixed(1)} ${(pivotX + dx).toFixed(1)},${(pivotY - 22 - dy).toFixed(1)}`}
+              fill={aligned ? "#fbbf24" : accentHex}
+              fillOpacity={aligned ? "0.34" : "0.14"}
+              stroke={aligned ? "#fde047" : accentHex}
+              strokeWidth={aligned ? "1.8" : "1.2"}
+              strokeDasharray="4 3"
+            />
+            <line
+              x1={pivotX}
+              y1={pivotY - 22}
+              x2={pivotX}
+              y2={pivotY - 22 - coneLen}
+              stroke={aligned ? "#fef08a" : accentHex}
+              strokeWidth="1.2"
+            />
+            {/* Concentrator Lens Dome */}
+            <path
+              d={`M ${pivotX - 18} ${pivotY - 14} Q ${pivotX} ${pivotY - 36} ${pivotX + 18} ${pivotY - 14} Z`}
+              fill={aligned ? "#fde68a" : "#bae6fd"}
+              fillOpacity="0.4"
+              stroke={aligned ? "#fbbf24" : accentHex}
+              strokeWidth="1.6"
+            />
+          </g>
+        </g>
+
+        {/* Bottom angle readout */}
+        <text x="10" y="208" fill="#cbd5e1" fontSize="9.5" fontFamily="monospace">
+          Axis: {axisAngleDeg >= 0 ? "+" : ""}
+          {axisAngleDeg.toFixed(1)}° · Error: {Math.abs(axisAngleDeg - sunAngleDeg).toFixed(1)}°
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+function TimelineBar({
+  label,
+  tpS,
+  currentTimeS,
+  intervals,
+  durationS,
+  colorClass,
+}: {
+  label: string;
+  tpS: number;
+  currentTimeS: number;
+  intervals: TimeInterval[];
+  durationS: number;
+  colorClass: string;
+}) {
+  const playheadPct = tpS > 0 ? (currentTimeS / tpS) * 100 : 0;
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="font-medium text-slate-200">{label}</span>
+        <span className="font-mono-num font-semibold text-slate-100">
+          {durationS.toFixed(2)} s / {tpS.toFixed(1)} s{" "}
+          <span className="text-slate-400">
+            ({tpS > 0 ? ((durationS / tpS) * 100).toFixed(1) : "0.0"}%)
+          </span>
+        </span>
+      </div>
+      <div className="relative h-5 w-full overflow-hidden rounded border border-slate-700/80 bg-slate-900/90">
+        {intervals.map((iv, idx) => {
+          const leftPct = (iv.startS / tpS) * 100;
+          const widthPct = ((iv.endS - iv.startS) / tpS) * 100;
+          return (
+            <div
+              key={idx}
+              className={`absolute top-0 bottom-0 ${colorClass}`}
+              style={{ left: `${leftPct}%`, width: `${Math.max(0.5, widthPct)}%` }}
+            />
+          );
+        })}
+        {/* Turnaround markers at T/4 (+Θmax) and 3T/4 (-Θmax) */}
+        <div
+          className="absolute top-0 bottom-0 w-px bg-slate-500/50"
+          style={{ left: "25%" }}
+          title="Peak +Θ_max turnaround (slowest pitch speed)"
+        />
+        <div
+          className="absolute top-0 bottom-0 w-px bg-slate-500/50"
+          style={{ left: "75%" }}
+          title="Trough −Θ_max turnaround (slowest pitch speed)"
+        />
+        {/* Live playhead */}
+        <div
+          className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_#fff]"
+          style={{ left: `${playheadPct}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function WavePitchExplainerModal({
+  open,
+  onClose,
+  currentBuoyAngles,
+}: WavePitchExplainerModalProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // Default to the High-Pitch Reversal teaching example (±30°, Tp=14 s, Sun=30°, ±4°)
+  const [thetaMaxDeg, setThetaMaxDeg] = useState(30);
+  const [sunAngleDeg, setSunAngleDeg] = useState(30);
+  const [acceptHalfDeg, setAcceptHalfDeg] = useState(4);
+  const [tpS, setTpS] = useState(14);
+
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [speed, setSpeed] = useState<0.25 | 0.5 | 1>(0.5);
+  const [timeS, setTimeS] = useState(0);
+
+  // Open / close native <dialog> via showModal()
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  // Native close listener + light-dismiss fallback for browsers lacking closedBy
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const handleClose = () => {
+      dialog.returnValue = "";
+      onClose();
+    };
+    dialog.addEventListener("close", handleClose);
+
+    let cleanupFallback: (() => void) | null = null;
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const isOutside = (e: PointerEvent) => {
+        const r = dialog.getBoundingClientRect();
+        return (
+          e.clientX < r.left ||
+          e.clientX > r.right ||
+          e.clientY < r.top ||
+          e.clientY > r.bottom
+        );
+      };
+      const onDown = (e: PointerEvent) => {
+        pressedOutside = isOutside(e);
+      };
+      const onUp = (e: PointerEvent) => {
+        if (pressedOutside && isOutside(e) && dialog.open) {
+          dialog.close();
+        }
+      };
+      dialog.addEventListener("pointerdown", onDown);
+      dialog.addEventListener("pointerup", onUp);
+      cleanupFallback = () => {
+        dialog.removeEventListener("pointerdown", onDown);
+        dialog.removeEventListener("pointerup", onUp);
+      };
+    }
+
+    return () => {
+      dialog.removeEventListener("close", handleClose);
+      cleanupFallback?.();
+    };
+  }, [onClose]);
+
+  // Animation loop while modal is open & playing
+  useEffect(() => {
+    if (!open || !isPlaying) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      setTimeS((prev) => (prev + dtSec * speed) % tpS);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [open, isPlaying, speed, tpS]);
+
+  const metrics = useMemo(
+    () =>
+      evaluateWavePitchComparison({
+        tpS,
+        thetaMaxDeg,
+        sunAngleDeg,
+        acceptHalfDeg,
+      }),
+    [tpS, thetaMaxDeg, sunAngleDeg, acceptHalfDeg],
+  );
+
+  const pitchState = instantaneousPitchState(timeS, tpS, thetaMaxDeg);
+  const trackingAligned = Math.abs(pitchState.pitchDeg) <= acceptHalfDeg;
+  const fixedAligned = Math.abs(pitchState.pitchDeg - sunAngleDeg) <= acceptHalfDeg;
+
+  const speedPct =
+    pitchState.maxSpeedDegS > 1e-6
+      ? (pitchState.angularSpeedDegS / pitchState.maxSpeedDegS) * 100
+      : 0;
+  const isTurnaroundDwell = speedPct < 35 && thetaMaxDeg > 0;
+
+  function loadHighPitchReversal() {
+    setThetaMaxDeg(30);
+    setSunAngleDeg(30);
+    setAcceptHalfDeg(4);
+    setTpS(14);
+    setTimeS(0);
+  }
+
+  function loadModeratePitchNormal() {
+    setThetaMaxDeg(5);
+    setSunAngleDeg(30);
+    setAcceptHalfDeg(4);
+    setTpS(14);
+    setTimeS(0);
+  }
+
+  function loadCurrentBuoy() {
+    setThetaMaxDeg(Math.min(45, Math.max(0, Number(currentBuoyAngles.thetaMaxDeg.toFixed(1)))));
+    setTpS(Math.min(20, Math.max(6, Number(currentBuoyAngles.tpS.toFixed(1)))));
+    setAcceptHalfDeg(
+      Math.min(25, Math.max(2, Number(currentBuoyAngles.acceptHalfDeg.toFixed(1)))),
+    );
+    setTimeS(0);
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="wave-pitch-explainer-title"
+      className="tribikos-dialog"
+      {...({ closedby: "any" } as Record<string, string>)}
+    >
+      {/* Modal Header */}
+      <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-[#0d162a] px-5 py-3.5">
+        <div className="flex items-start gap-2.5">
+          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-violet-400/50 bg-violet-950/70 text-violet-200">
+            <Compass className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 id="wave-pitch-explainer-title" className="text-base font-bold text-slate-50">
+              When can a fixed mount catch more sunlight?
+            </h1>
+            <p className="text-xs text-slate-400 mt-0.5">
+              A rocking buoy whips fastest through its upright center (0°) and slows nearly to a
+              stop at each wave turnaround (±Θₘₐₓ). Your main workbench simulation remains untouched.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          autoFocus
+          aria-label="Close wave-pitch explainer"
+          onClick={() => dialogRef.current?.close()}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-400 hover:text-white"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="overflow-y-auto p-5 space-y-4">
+        {/* Preset Comparison Pills */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Compare Cases:
+          </span>
+          <button
+            type="button"
+            onClick={loadHighPitchReversal}
+            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+              thetaMaxDeg === 30 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
+                ? "border-amber-400/70 bg-amber-500/20 text-amber-100"
+                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-400/60"
+            }`}
+          >
+            High-Pitch Reversal (±30°, Fixed Wins: 2.33 s vs 1.19 s)
+          </button>
+          <button
+            type="button"
+            onClick={loadModeratePitchNormal}
+            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+              thetaMaxDeg === 5 && sunAngleDeg === 30 && acceptHalfDeg === 4 && tpS === 14
+                ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-100"
+                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-400/60"
+            }`}
+          >
+            Moderate-Pitch Normal (±5°, Tracking Wins: 8.26 s vs 0.00 s)
+          </button>
+          <button
+            type="button"
+            onClick={loadCurrentBuoy}
+            className="inline-flex items-center gap-1 rounded-full border border-violet-400/50 bg-violet-950/60 px-3 py-1 text-xs font-medium text-violet-100 hover:bg-violet-900/70"
+          >
+            <Sparkles className="h-3 w-3" aria-hidden="true" />
+            Load Current Buoy Angles (Θ={currentBuoyAngles.thetaMaxDeg.toFixed(1)}°, Tₚ=
+            {currentBuoyAngles.tpS.toFixed(1)}s, ±{currentBuoyAngles.acceptHalfDeg.toFixed(1)}°)
+          </button>
+        </div>
+
+        {/* Synchronized Side-by-Side Animated Buoys */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <ExplainerBuoySvg
+            title="1. Idealized Tracking Mount"
+            subtitle={`Optical axis rests aimed at Sun (${sunAngleDeg}°) + pitch θ(t)`}
+            restAngleDeg={sunAngleDeg}
+            pitchDeg={pitchState.pitchDeg}
+            sunAngleDeg={sunAngleDeg}
+            acceptHalfDeg={acceptHalfDeg}
+            aligned={trackingAligned}
+            accentHex="#22d3ee"
+          />
+          <ExplainerBuoySvg
+            title="2. Fixed Zenith Mount"
+            subtitle="Optical axis rests upright (0°) + pitch θ(t)"
+            restAngleDeg={0}
+            pitchDeg={pitchState.pitchDeg}
+            sunAngleDeg={sunAngleDeg}
+            acceptHalfDeg={acceptHalfDeg}
+            aligned={fixedAligned}
+            accentHex="#a78bfa"
+          />
+        </div>
+
+        {/* Playback Controls + Scrubber + Instantaneous Angular Pitch Speed Meter */}
+        <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setIsPlaying((p) => !p)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/50 bg-cyan-950/60 px-3 py-1 text-xs font-semibold text-cyan-100 hover:bg-cyan-900/70"
+              >
+                {isPlaying ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                    Pause
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    Play
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTimeS(0);
+                  setIsPlaying(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-slate-500"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Replay
+              </button>
+
+              <div
+                role="group"
+                aria-label="Animation playback speed"
+                className="ml-1 inline-flex rounded-md border border-slate-800 bg-slate-900 p-0.5 text-[11px]"
+              >
+                {([0.25, 0.5, 1] as const).map((sp) => (
+                  <button
+                    key={sp}
+                    type="button"
+                    aria-pressed={speed === sp}
+                    onClick={() => setSpeed(sp)}
+                    className={`rounded px-2 py-0.5 font-mono-num ${
+                      speed === sp
+                        ? "bg-slate-700 text-white font-semibold"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {sp}×
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Instantaneous Pitch & Angular Speed Meter */}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-mono-num text-slate-300">
+                t = <strong className="text-white">{timeS.toFixed(2)} s</strong> / {tpS.toFixed(1)} s
+              </span>
+              <span className="font-mono-num text-slate-300">
+                θ(t) ={" "}
+                <strong className="text-cyan-200">
+                  {pitchState.pitchDeg >= 0 ? "+" : ""}
+                  {pitchState.pitchDeg.toFixed(1)}°
+                </strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono-num text-[11px] text-slate-300">
+                  |θ̇(t)| = <strong>{pitchState.angularSpeedDegS.toFixed(1)} °/s</strong>
+                </span>
+                <div className="h-2.5 w-24 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full transition-all duration-75 ${
+                      isTurnaroundDwell ? "bg-amber-400" : "bg-cyan-400"
+                    }`}
+                    style={{ width: `${speedPct.toFixed(1)}%` }}
+                  />
+                </div>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                    isTurnaroundDwell
+                      ? "bg-amber-950/80 text-amber-200 border border-amber-500/50"
+                      : "bg-cyan-950/80 text-cyan-200 border border-cyan-500/40"
+                  }`}
+                >
+                  {isTurnaroundDwell ? "Slow Turnaround Dwell" : "Fast Center Crossing"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Timeline Scrubber */}
+          <div className="space-y-2">
+            <label htmlFor="explainer-scrubber" className="sr-only">
+              Scrub wave cycle time
+            </label>
+            <input
+              id="explainer-scrubber"
+              type="range"
+              min={0}
+              max={tpS}
+              step={0.02}
+              value={Math.min(tpS, timeS)}
+              onChange={(e) => {
+                setIsPlaying(false);
+                setTimeS(Number(e.target.value));
+              }}
+              style={{
+                ["--slider-progress" as string]: `${(timeS / Math.max(tpS, 0.01)) * 100}%`,
+              }}
+              className="tribikos-slider"
+            />
+
+            <TimelineBar
+              label="Idealized Tracking Alignment Windows (θ_pitch ∈ [−Δ, +Δ])"
+              tpS={tpS}
+              currentTimeS={timeS}
+              intervals={metrics.trackingIntervals}
+              durationS={metrics.trackingTimeS}
+              colorClass="bg-cyan-400/75"
+            />
+            <TimelineBar
+              label="Fixed Zenith Alignment Windows (θ_pitch ∈ [θ_sun − Δ, θ_sun + Δ])"
+              tpS={tpS}
+              currentTimeS={timeS}
+              intervals={metrics.fixedIntervals}
+              durationS={metrics.fixedTimeS}
+              colorClass="bg-amber-400/80"
+            />
+            <div className="flex justify-between font-mono-num text-[10px] text-slate-500">
+              <span>0 s (0° fast)</span>
+              <span>{(tpS * 0.25).toFixed(2)} s (+Θₘₐₓ slow dwell)</span>
+              <span>{(tpS * 0.5).toFixed(2)} s (0° fast)</span>
+              <span>{(tpS * 0.75).toFixed(2)} s (−Θₘₐₓ slow dwell)</span>
+              <span>{tpS.toFixed(1)} s</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Interactive Assumption Sliders */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+          <SliderField
+            label="Pitch Amplitude"
+            symbol="Θ_max"
+            unit="°"
+            value={thetaMaxDeg}
+            min={0}
+            max={45}
+            step={0.5}
+            decimals={1}
+            tooltip="Sinusoidal wave-pitch amplitude ±Θ_max [0°–45°]."
+            onChange={setThetaMaxDeg}
+          />
+          <SliderField
+            label="Sun Zenith Angle"
+            symbol="θ_sun"
+            unit="°"
+            value={sunAngleDeg}
+            min={0}
+            max={60}
+            step={1}
+            decimals={0}
+            accentColor="#fbbf24"
+            tooltip="Sun angle measured from vertical zenith [0°–60°]."
+            onChange={setSunAngleDeg}
+          />
+          <SliderField
+            label="Acceptance Half-Angle"
+            symbol="±Δ"
+            unit="°"
+            value={acceptHalfDeg}
+            min={2}
+            max={25}
+            step={0.5}
+            decimals={1}
+            accentColor="#a78bfa"
+            tooltip="Hard-cone half-angle Δ [2°–25°]. Maps to equivalent concentration C = 1 / sin(Δ)."
+            onChange={setAcceptHalfDeg}
+          />
+          <SliderField
+            label="Wave Period"
+            symbol="T_p"
+            unit="s"
+            value={tpS}
+            min={6}
+            max={20}
+            step={0.5}
+            decimals={1}
+            accentColor="#10b981"
+            tooltip="Regular sinusoidal wave period T_p [6–20 s]."
+            onChange={(v) => {
+              setTpS(v);
+              setTimeS((prev) => prev % v);
+            }}
+          />
+        </div>
+
+        {/* Explicitly Distinguished 3 Quantities + Modeling Assumptions */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+          <div className="rounded-lg border border-cyan-500/35 bg-cyan-950/20 p-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+              1. Time in Alignment (Hard Cone, s / wave)
+            </div>
+            <div className="mt-1.5 space-y-1 font-mono-num">
+              <div className="flex justify-between">
+                <span className="text-slate-300">Idealized Tracking:</span>
+                <strong className="text-cyan-100">{metrics.trackingTimeS.toFixed(2)} s</strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-300">Fixed Zenith:</span>
+                <strong className="text-amber-200">{metrics.fixedTimeS.toFixed(2)} s</strong>
+              </div>
+            </div>
+            <p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
+              Exact analytical <span className="font-mono-num">arcsin</span> integral (independent
+              of animation frame rate) for a hard <span className="font-mono-num">±{acceptHalfDeg}°</span>{" "}
+              cutoff.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-violet-500/35 bg-violet-950/20 p-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-violet-300">
+              2. Simulated Gaussian Beam Capture (η̄ %)
+            </div>
+            <div className="mt-1.5 space-y-1 font-mono-num">
+              <div className="flex justify-between">
+                <span className="text-slate-300">Idealized Tracking:</span>
+                <strong className="text-cyan-100">{metrics.trackingGaussianPct.toFixed(2)}%</strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-300">Fixed Zenith:</span>
+                <strong className="text-amber-200">{metrics.fixedGaussianPct.toFixed(2)}%</strong>
+              </div>
+            </div>
+            <p className="mt-1.5 text-[11px] text-slate-400 leading-snug">
+              Matches solver 256-phase midpoint Gaussian <span className="font-mono-num">erf</span>{" "}
+              optics (<span className="font-mono-num">C = {metrics.equivalentC.toFixed(2)}×</span>,{" "}
+              <span className="font-mono-num">σ_beam = 0.020 rad</span>).
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-700/80 bg-slate-900/60 p-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+              3. Full 24-Hr Freshwater Yield (L/day) &amp; Limits
+            </div>
+            <p className="mt-1.5 text-[11px] text-slate-300 leading-snug">
+              Both metrics above evaluate a <em>single</em> regular sinusoidal wave at fixed Sun
+              angle. Full workbench <strong>Daily Freshwater Yield (L/day)</strong> integrates
+              changing diurnal Sun zenith, diffuse DHI (<span className="font-mono-num">1/C</span>),
+              thermal holdup, and MED BPE choking. Real ocean seas have irregular wave-group
+              amplitudes that soften turnaround dwell.
+            </p>
+          </div>
+        </div>
+
+        {/* Future Discovery Widget Candidates */}
+        <div className="rounded-lg border border-slate-800/80 bg-slate-950/50 px-3 py-2 text-[11px] text-slate-400">
+          <strong className="text-slate-300">Planned Workbench Discovery Explainers:</strong>{" "}
+          (a) <em>Why can adding extra MED effects stall daily freshwater yield via cumulative BPE choking?</em>{" "}
+          · (b) <em>How can Gain Output Ratio (GOR) rise while daily freshwater yield falls?</em>
+        </div>
+      </div>
+    </dialog>
+  );
+}
