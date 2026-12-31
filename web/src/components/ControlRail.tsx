@@ -1,5 +1,5 @@
 import { useRef, useState, type ChangeEvent } from "react";
-import { Layers, RotateCcw, Sun, Upload, Waves } from "lucide-react";
+import { AlertTriangle, Layers, RotateCcw, Sun, Upload, Waves } from "lucide-react";
 import {
   T_REF_K,
   U_WALL_DROPWISE_W_M2_K,
@@ -37,6 +37,16 @@ export function ControlRail({
     Math.abs(config.u_wall_w_m2_k - U_WALL_FILMWISE_W_M2_K);
 
   const seaTempC = config.t_sea_k - T_REF_K;
+
+  const isTpOutOfRomRange = Boolean(
+    activeRom &&
+      (config.tp_s < activeRom.period_min_s - 1e-9 ||
+        config.tp_s > activeRom.period_max_s + 1e-9),
+  );
+  const isNarrowRomGrid = Boolean(
+    activeRom &&
+      (activeRom.period_min_s > 2.0 + 1e-9 || activeRom.period_max_s < 30.0 - 1e-9),
+  );
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -313,15 +323,53 @@ export function ControlRail({
         </div>
 
         {activeRom && (
-          <div className="rounded border border-emerald-500/30 bg-emerald-950/25 px-2 py-1.5 text-[11px] text-emerald-100/90">
-            <div className="font-medium truncate" title={activeRom.description}>
-              {activeRom.description || "Uploaded rom_hydrodynamics.json"}
+          <div className="space-y-1.5">
+            <div className="rounded border border-emerald-500/30 bg-emerald-950/25 px-2 py-1.5 text-[11px] text-emerald-100/90">
+              <div className="font-medium truncate" title={activeRom.description}>
+                {activeRom.description || "Uploaded rom_hydrodynamics.json"}
+              </div>
+              <div className="font-mono-num text-[10px] text-emerald-300/80 mt-0.5">
+                rev #{activeRom.revision} ({activeRom.sha256_short.slice(0, 8)}) ·{" "}
+                {activeRom.num_points} pts · T ∈ [{activeRom.period_min_s.toFixed(1)},{" "}
+                {activeRom.period_max_s.toFixed(1)}] s · T<sub>n</sub>={activeRom.t_n_pitch_s}s
+              </div>
+              <div className="font-mono-num text-[10px] text-emerald-200/85 mt-0.5">
+                Nominal ζ = {activeRom.damping_zeta.toFixed(2)} (overrides ζ slider)
+              </div>
             </div>
-            <div className="font-mono-num text-[10px] text-emerald-300/80 mt-0.5">
-              rev #{activeRom.revision} ({activeRom.sha256_short.slice(0, 8)}) ·{" "}
-              {activeRom.num_points} pts · T ∈ [{activeRom.period_min_s.toFixed(1)},{" "}
-              {activeRom.period_max_s.toFixed(1)}] s · T<sub>n</sub>={activeRom.t_n_pitch_s}s
-            </div>
+
+            {isTpOutOfRomRange ? (
+              <div
+                role="status"
+                className="flex items-start gap-1.5 rounded border border-amber-500/50 bg-amber-950/50 px-2 py-1.5 text-[10.5px] text-amber-100 leading-snug"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300 mt-0.5" aria-hidden="true" />
+                <span>
+                  <span className="font-mono-num">
+                    T<sub>p</sub> = {config.tp_s.toFixed(1)} s
+                  </span>{" "}
+                  lies outside uploaded ROM table{" "}
+                  <span className="font-mono-num">
+                    [{activeRom.period_min_s.toFixed(1)}, {activeRom.period_max_s.toFixed(1)}] s
+                  </span>{" "}
+                  — solver clamps RAO to nearest endpoint.
+                </span>
+              </div>
+            ) : isNarrowRomGrid ? (
+              <div
+                role="status"
+                className="flex items-start gap-1.5 rounded border border-amber-500/35 bg-amber-950/25 px-2 py-1 text-[10px] text-amber-200/90 leading-snug"
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300/90 mt-0.5" aria-hidden="true" />
+                <span>
+                  Partial period table{" "}
+                  <span className="font-mono-num">
+                    [{activeRom.period_min_s.toFixed(1)}, {activeRom.period_max_s.toFixed(1)}] s
+                  </span>{" "}
+                  (slider spans 2.0–30.0 s); outside periods clamp to endpoints.
+                </span>
+              </div>
+            ) : null}
           </div>
         )}
 
