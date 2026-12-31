@@ -364,7 +364,7 @@ export function TopHeader({
             <div className="flex items-center gap-1.5">
               {isFailed && (
                 <span className="rounded border border-rose-500/60 bg-rose-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
-                  Domain Breach
+                  Halted (Status −1)
                 </span>
               )}
               <Flame className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
@@ -486,8 +486,8 @@ export function TopHeader({
             <strong>INFEASIBLE_OR_NONCONVERGED (Status −1):</strong> Last valid plotted sample{" "}
             <span className="font-mono-num font-semibold">t = {validHHMM}</span> · First failed
             sample <span className="font-mono-num font-semibold">t = {failHHMM}</span> solar time —
-            daily &amp; partial cumulative totals withheld. Solver exited Sharqawy/cascade physical
-            bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg).
+            daily &amp; partial cumulative totals withheld. The solver reached a model limit or
+            could not converge.
           </span>
         </div>
       )}

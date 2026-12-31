@@ -217,7 +217,7 @@ export function ExergyTradespaceTab({
         hovertemplate:
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
           "<b>UNAVAILABLE — Failed Solve (Status −1)</b><br>" +
-          "Exited Sharqawy/cascade bounds (T ∈ [5, 135] °C, s ∈ [0, 120] g/kg)<extra></extra>",
+          "The solver reached a model limit or could not converge.<extra></extra>",
       },
       {
         type: "contour",
@@ -535,8 +535,8 @@ export function ExergyTradespaceTab({
               <strong className="font-mono-num">
                 (N = {config.n_stages}, C = {config.concentration_ratio.toFixed(1)}×)
               </strong>{" "}
-              is a <strong>Failed / Infeasible Case (Status −1)</strong> — masked out of valid
-              yield &amp; contour surfaces.
+              returned <strong>Status −1</strong> (the solver reached a model limit or could not
+              converge) — masked out of valid yield &amp; contour surfaces.
             </span>
           </div>
         )}
