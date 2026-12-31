@@ -138,23 +138,23 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
       {/* Top Non-Overlapping Optical Telemetry Chips */}
       <div className="mt-2 grid grid-cols-3 gap-1.5 font-mono-num text-[11px]">
         <div
-          className={`rounded-md border px-2 py-1 ${
+          className={`rounded-md border px-1.5 py-1 ${
             focalSpill
               ? "border-rose-500/60 bg-rose-950/35"
               : "border-slate-800 bg-slate-950/75"
           }`}
         >
-          <div className="text-[9.5px] text-slate-400">Pitch Θₘₐₓ</div>
+          <div className="text-[10px] text-slate-400 whitespace-nowrap">Pitch Θₘₐₓ</div>
           <div className={`font-semibold ${focalSpill ? "text-rose-200" : "text-slate-100"}`}>
             ±{formatFixed(thetaMaxDeg, 1)}°
           </div>
         </div>
-        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-2 py-1">
-          <div className="text-[9.5px] text-slate-400">Accept ±θₐ</div>
+        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1">
+          <div className="text-[10px] text-slate-400 whitespace-nowrap">Cone ±θₐ</div>
           <div className="font-semibold text-cyan-200">±{formatFixed(thetaAcceptDeg, 1)}°</div>
         </div>
-        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-2 py-1">
-          <div className="text-[9.5px] text-slate-400">Noon η̄_cap</div>
+        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1">
+          <div className="text-[10px] text-slate-400 whitespace-nowrap">Noon η̄_cap</div>
           <div className="font-semibold text-amber-200">
             {optics ? `${(optics.wave_averaged_capture_noon * 100).toFixed(1)}%` : "—"}
           </div>
@@ -233,11 +233,14 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
             Zenith 0°
           </text>
 
-          {/* Waterline & Sea Temp Labels */}
-          <text x="8" y="216" fill="#7dd3fc" fontSize="9" fontFamily="monospace">
-            Waterline (Hₛ={formatFixed(simulation?.config.hs_m, 1)} m)
+          {/* Waterline & Sea State Labels (clear of chined floatation hull) */}
+          <text x="8" y="218" fill="#7dd3fc" fontSize="9" fontFamily="monospace">
+            Waterline
           </text>
-          <text x="8" y="241" fill="#38bdf8" fontSize="9" fontFamily="monospace">
+          <text x="8" y="242" fill="#38bdf8" fontSize="9" fontFamily="monospace">
+            Hₛ = {formatFixed(simulation?.config.hs_m, 1)} m
+          </text>
+          <text x="8" y="256" fill="#38bdf8" fontSize="9" fontFamily="monospace">
             T_sea = {simulation ? formatFixed(simulation.config.t_sea_k - 273.15, 1) : "—"} °C
           </text>
 
