@@ -156,33 +156,81 @@ function ExplainerBuoySvg({
           );
         })}
 
-        {/* Rocking Buoy Hull pivoted directly around (focalX, focalY) */}
+        {/* Rocking Oceanographic Chined Buoy Hull pivoted directly around (focalX, focalY) */}
         <g transform={`rotate(${pitchDeg.toFixed(2)}, ${focalX}, ${focalY})`}>
-          {/* Submerged spar body */}
+          {/* Starboard mini sensor mast */}
+          <line
+            x1={focalX + 32}
+            y1={focalY + 8}
+            x2={focalX + 32}
+            y2={focalY - 10}
+            stroke="#94a3b8"
+            strokeWidth="1.3"
+          />
+          <circle cx={focalX + 32} cy={focalY - 11.5} r="1.8" fill="#fbbf24" />
+          {/* Wide angular chined floatation hull */}
+          <polygon
+            points={`${focalX - 36},${focalY + 8} ${focalX + 36},${focalY + 8} ${focalX + 40},${focalY + 15} ${focalX + 18},${focalY + 27} ${focalX - 18},${focalY + 27} ${focalX - 40},${focalY + 15}`}
+            fill="#273549"
+            stroke="#64748b"
+            strokeWidth="1.3"
+          />
+          <line
+            x1={focalX - 39}
+            y1={focalY + 15}
+            x2={focalX + 39}
+            y2={focalY + 15}
+            stroke="#475569"
+            strokeWidth="0.9"
+          />
+          {/* Sharp-edged central MED casing + miniature condenser fins */}
           <rect
             x={focalX - 16}
-            y={focalY + 13}
+            y={focalY + 26}
             width="32"
-            height="42"
-            rx="5"
-            fill="#1e293b"
+            height="19"
+            rx="1"
+            fill="#0f172a"
             stroke="#64748b"
-            strokeWidth="1.5"
+            strokeWidth="1.2"
           />
-          {/* Floatation collar */}
+          {[36, 41].map((dyFin) => (
+            <g key={dyFin}>
+              <rect
+                x={focalX - 23}
+                y={focalY + dyFin}
+                width="7"
+                height="2"
+                fill="#0284c7"
+              />
+              <rect
+                x={focalX + 16}
+                y={focalY + dyFin}
+                width="7"
+                height="2"
+                fill="#0284c7"
+              />
+            </g>
+          ))}
+          {/* Open V-truss struts + thin horizontal heave-damping plate */}
+          <g stroke="#64748b" strokeWidth="1.2">
+            <line x1={focalX - 11} y1={focalY + 45} x2={focalX - 22} y2={focalY + 53} />
+            <line x1={focalX + 11} y1={focalY + 45} x2={focalX + 22} y2={focalY + 53} />
+            <line x1={focalX} y1={focalY + 45} x2={focalX} y2={focalY + 53} />
+          </g>
           <rect
-            x={focalX - 28}
-            y={focalY + 5}
-            width="56"
-            height="9"
-            rx="4"
+            x={focalX - 27}
+            y={focalY + 53}
+            width="54"
+            height="3"
+            rx="0.5"
             fill="#334155"
             stroke="#94a3b8"
-            strokeWidth="1"
+            strokeWidth="0.9"
           />
         </g>
 
-        {/* Concentrator Dome, Optical Axis Centerline & ±Δ° Acceptance Cone anchored at (focalX, focalY) */}
+        {/* Flat-Top Fresnel/CPC Funnel, Optical Axis Centerline & ±Δ° Acceptance Cone anchored at (focalX, focalY) */}
         <g transform={`rotate(${axisAngleDeg.toFixed(2)}, ${focalX}, ${focalY})`}>
           <polygon
             points={`${focalX},${focalY} ${(focalX - dx).toFixed(2)},${(focalY - dy).toFixed(2)} ${(focalX + dx).toFixed(2)},${(focalY - dy).toFixed(2)}`}
@@ -202,13 +250,24 @@ function ExplainerBuoySvg({
             strokeWidth="1.25"
             strokeOpacity="0.9"
           />
-          {/* Concentrator lens dome centered around (focalX, focalY) */}
-          <path
-            d={`M ${focalX - 18} ${focalY + 5} Q ${focalX} ${focalY - 17} ${focalX + 18} ${focalY + 5} Z`}
-            fill={aligned ? "#fde68a" : "#bae6fd"}
-            fillOpacity="0.4"
+          {/* Upward-flaring trapezoidal CPC funnel tapering down to flush quartz window */}
+          <polygon
+            points={`${focalX - 20},${focalY} ${focalX + 20},${focalY} ${focalX + 10},${focalY + 10} ${focalX - 10},${focalY + 10}`}
+            fill={aligned ? "#fde68a" : "#38bdf8"}
+            fillOpacity="0.32"
             stroke={aligned ? "#fbbf24" : accentHex}
-            strokeWidth="1.6"
+            strokeWidth="1.4"
+          />
+          {/* Flat top Fresnel aperture bezel */}
+          <rect
+            x={focalX - 21}
+            y={focalY - 2}
+            width="42"
+            height="3.2"
+            rx="0.5"
+            fill="#334155"
+            stroke={aligned ? "#fde047" : accentHex}
+            strokeWidth="1"
           />
         </g>
 

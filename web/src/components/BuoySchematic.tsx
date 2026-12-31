@@ -34,6 +34,31 @@ function tempToStageFill(tempC: number): string {
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+/** Generate inward-grooved Fresnel prism sawtooth polyline points across [xStart, xEnd]. */
+function buildFresnelSawtoothPoints(
+  xStart: number,
+  xEnd: number,
+  yTop: number,
+  yTip: number,
+  teeth: number,
+): string {
+  const pts: string[] = [];
+  const pitch = (xEnd - xStart) / teeth;
+  for (let i = 0; i < teeth; i++) {
+    const x0 = xStart + i * pitch;
+    const xMid = x0 + pitch * 0.5;
+    const x1 = x0 + pitch;
+    pts.push(`${x0.toFixed(1)},${yTop}`);
+    pts.push(`${xMid.toFixed(1)},${yTip}`);
+    if (i === teeth - 1) {
+      pts.push(`${x1.toFixed(1)},${yTop}`);
+    }
+  }
+  return pts.join(" ");
+}
+
+const FRESNEL_TEETH_POINTS = buildFresnelSawtoothPoints(110, 250, 130, 135, 14);
+
 export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProps) {
   const optics = simulation?.optics_wave;
   const waterfall = simulation?.stage_waterfall;
@@ -45,23 +70,28 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
   const focalSpill = optics?.focal_spill_warning ?? false;
   const visualTiltDeg = Math.min(36, thetaMaxDeg);
 
-  // Exact world coordinates of the rotated dome focal vertex (180, 146) pivoted around waterline (180, 226)
+  // Concentration-coupled CPC throat half-width (wide at 1x, tightly funneled at 15x)
+  const concRatio = simulation?.config.concentration_ratio ?? 5.0;
+  const throatHalfW = Math.round(22 + 24 / Math.sqrt(Math.max(1, concRatio)));
+
+  // Exact world coordinates of rotated flat Fresnel aperture focal vertex (180, 128)
+  // pivoted around waterline center (180, 226) -> 0.00 px optical ray parallax
   const pivotX = 180;
   const pivotY = 226;
-  const domeFocalLocalY = 146;
+  const apertureFocalLocalY = 128;
   const tiltRad = (visualTiltDeg * Math.PI) / 180;
-  const apX = pivotX + (pivotY - domeFocalLocalY) * Math.sin(tiltRad);
-  const apY = pivotY - (pivotY - domeFocalLocalY) * Math.cos(tiltRad);
+  const apX = pivotX + (pivotY - apertureFocalLocalY) * Math.sin(tiltRad);
+  const apY = pivotY - (pivotY - apertureFocalLocalY) * Math.cos(tiltRad);
 
-  // Acceptance cone geometry anchored at concentrator dome focal vertex (180, 146) inside rotated group
-  const coneLen = 114;
+  // Acceptance cone geometry anchored right at flat top Fresnel aperture (180, 128)
+  const coneLen = 104;
   const acceptRad = (Math.min(58, thetaAcceptDeg) * Math.PI) / 180;
   const coneDx = Math.sin(acceptRad) * coneLen;
   const coneDy = Math.cos(acceptRad) * coneLen;
 
-  // Stack N stages cleanly inside the spar column (y = 204 .. 388, height = 184 px)
-  const stackTop = 204;
-  const stackHeight = 184;
+  // Stack N stages cleanly inside the double-walled MED cutaway (y = 194 .. 382, height = 188 px)
+  const stackTop = 194;
+  const stackHeight = 188;
   const nStages = Math.max(1, stages.length);
   const gap = nStages > 8 ? 2 : 3;
   const stageH = (stackHeight - gap * (nStages - 1)) / nStages;
@@ -105,7 +135,7 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
         </div>
       </div>
 
-      {/* Top Non-Overlapping Optical Telemetry Chips (replaces cramped SVG overlay box) */}
+      {/* Top Non-Overlapping Optical Telemetry Chips */}
       <div className="mt-2 grid grid-cols-3 gap-1.5 font-mono-num text-[11px]">
         <div
           className={`rounded-md border px-2 py-1 ${
@@ -131,13 +161,13 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
         </div>
       </div>
 
-      {/* Live SVG Cross-Section */}
+      {/* Live Engineering Cross-Section SVG */}
       <div className="relative flex-1 flex items-center justify-center min-h-[370px] py-1.5">
         <svg
           role="img"
-          aria-label={`Spar-buoy schematic at peak production ${peakTimeLabel}. Pitch amplitude ${formatFixed(thetaMaxDeg, 1)} degrees versus optical acceptance cone plus or minus ${formatFixed(thetaAcceptDeg, 1)} degrees across ${nStages} MED stages.`}
-          viewBox="0 0 360 482"
-          className="w-full max-w-[368px] h-auto max-h-[500px] select-none rounded-lg overflow-hidden"
+          aria-label={`Oceanographic MED buoy cross-section at peak production ${peakTimeLabel}. Pitch amplitude ${formatFixed(thetaMaxDeg, 1)} degrees versus optical acceptance cone plus or minus ${formatFixed(thetaAcceptDeg, 1)} degrees across ${nStages} MED stages.`}
+          viewBox="0 0 360 492"
+          className="w-full max-w-[368px] h-auto max-h-[505px] select-none rounded-lg overflow-hidden"
         >
           <defs>
             <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
@@ -156,16 +186,21 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
               <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.08" />
               <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.32" />
             </linearGradient>
-            <linearGradient id="domeGlass" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#bae6fd" stopOpacity="0.35" />
-              <stop offset="100%" stopColor="#0284c7" stopOpacity="0.14" />
+            <linearGradient id="cpcMirrorGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.24" />
+              <stop offset="50%" stopColor="#0f172a" stopOpacity="0.65" />
+              <stop offset="100%" stopColor="#7dd3fc" stopOpacity="0.22" />
+            </linearGradient>
+            <linearGradient id="hullSponsonGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#334155" />
+              <stop offset="100%" stopColor="#1e293b" />
             </linearGradient>
           </defs>
 
           {/* Sky & Sea background */}
           <rect x="0" y="0" width="360" height={pivotY} fill="url(#skyGrad)" />
           <path
-            d="M 0 226 Q 45 218 90 226 T 180 226 T 270 226 T 360 226 L 360 482 L 0 482 Z"
+            d="M 0 226 Q 45 218 90 226 T 180 226 T 270 226 T 360 226 L 360 492 L 0 492 Z"
             fill="url(#seaGrad)"
           />
           <path
@@ -176,10 +211,10 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
             strokeOpacity="0.65"
           />
 
-          {/* Vertical Zenith 0° Reference Axis anchored directly at rotated focal vertex (apX, apY) */}
+          {/* Vertical Zenith 0° Reference Axis anchored at exact rotated focal vertex (apX, apY) */}
           <line
             x1={apX.toFixed(2)}
-            y1="16"
+            y1="14"
             x2={apX.toFixed(2)}
             y2={apY.toFixed(2)}
             stroke="#64748b"
@@ -189,7 +224,7 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
           />
           <text
             x={(flipZenithLabel ? apX - 6 : apX + 6).toFixed(1)}
-            y="24"
+            y="22"
             textAnchor={flipZenithLabel ? "end" : "start"}
             fill="#94a3b8"
             fontSize="9.5"
@@ -198,88 +233,202 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
             Zenith 0°
           </text>
 
-          {/* Waterline Tag */}
-          <text x="10" y="216" fill="#7dd3fc" fontSize="9.5" fontFamily="monospace">
+          {/* Waterline & Sea Temp Labels */}
+          <text x="8" y="216" fill="#7dd3fc" fontSize="9" fontFamily="monospace">
             Waterline (Hₛ={formatFixed(simulation?.config.hs_m, 1)} m)
           </text>
-          <text x="10" y="241" fill="#38bdf8" fontSize="9.5" fontFamily="monospace">
+          <text x="8" y="241" fill="#38bdf8" fontSize="9" fontFamily="monospace">
             T_sea = {simulation ? formatFixed(simulation.config.t_sea_k - 273.15, 1) : "—"} °C
           </text>
 
-          {/* Tilted Spar Buoy Assembly pivoted around waterline center (180, 226) */}
+          {/* Tilted Oceanographic MED Buoy Assembly pivoted around waterline (180, 226) */}
           <g transform={`rotate(${visualTiltDeg.toFixed(2)}, ${pivotX}, ${pivotY})`}>
-            {/* Acceptance Cone ±θ_accept anchored at local focal vertex (180, 146) */}
+            {/* 1. Optical Acceptance Cone ±θ_accept anchored at flat Fresnel aperture (180, 128) */}
             <polygon
-              points={`${pivotX},${domeFocalLocalY} ${(pivotX - coneDx).toFixed(1)},${(domeFocalLocalY - coneDy).toFixed(1)} ${(pivotX + coneDx).toFixed(1)},${(domeFocalLocalY - coneDy).toFixed(1)}`}
+              points={`${pivotX},${apertureFocalLocalY} ${(pivotX - coneDx).toFixed(1)},${(apertureFocalLocalY - coneDy).toFixed(1)} ${(pivotX + coneDx).toFixed(1)},${(apertureFocalLocalY - coneDy).toFixed(1)}`}
               fill={focalSpill ? "url(#coneGradSpill)" : "url(#coneGradOk)"}
               stroke={focalSpill ? "#fb7185" : "#22d3ee"}
               strokeWidth="1.35"
               strokeDasharray="4 3"
             />
-            {/* Optical axis centerline */}
             <line
               x1={pivotX}
-              y1={domeFocalLocalY}
+              y1={apertureFocalLocalY}
               x2={pivotX}
-              y2={domeFocalLocalY - coneLen}
+              y2={apertureFocalLocalY - coneLen}
               stroke={focalSpill ? "#fda4af" : "#67e8f9"}
               strokeWidth="1.15"
               strokeOpacity="0.85"
             />
 
-            {/* Faceted Concentrator Dome (Fresnel / CPC) */}
+            {/* 2. Starboard Marine Navigation & Metocean Sensor Mast */}
+            <g>
+              <line
+                x1="262"
+                y1="182"
+                x2="262"
+                y2="114"
+                stroke="#94a3b8"
+                strokeWidth="2"
+              />
+              {/* Diagonal deck stanchion brace */}
+              <line
+                x1="262"
+                y1="166"
+                x2="274"
+                y2="182"
+                stroke="#64748b"
+                strokeWidth="1.3"
+              />
+              {/* Anemometer crossbar & cups */}
+              <line
+                x1="251"
+                y1="126"
+                x2="273"
+                y2="126"
+                stroke="#cbd5e1"
+                strokeWidth="1.3"
+              />
+              <circle cx="250" cy="126" r="2.2" fill="#94a3b8" />
+              <circle cx="274" cy="126" r="2.2" fill="#94a3b8" />
+              {/* Marine amber navigation beacon LED */}
+              <circle
+                cx="262"
+                cy="112"
+                r="4.5"
+                fill="#f59e0b"
+                fillOpacity="0.28"
+              />
+              <circle
+                cx="262"
+                cy="112"
+                r="2.4"
+                fill="#fbbf24"
+                stroke="#fef08a"
+                strokeWidth="0.8"
+              />
+            </g>
+
+            {/* 3. Upward-Flaring Trapezoidal CPC Funnel + Flat Sawtooth Fresnel Aperture Plate */}
+            {/* Reflective CPC parabolic/trapezoidal mirror cavity flush onto deck bulkhead */}
             <path
-              d="M 122 174 Q 130 124 180 120 Q 230 124 238 174 Z"
-              fill="url(#domeGlass)"
+              d={`M 106 130 Q 116 158 ${180 - throatHalfW} 178 L ${180 + throatHalfW} 178 Q 244 158 254 130 Z`}
+              fill="url(#cpcMirrorGrad)"
               stroke="#7dd3fc"
-              strokeWidth="1.8"
+              strokeWidth="1.6"
             />
-            <path
-              d="M 136 168 Q 146 136 180 132 Q 214 136 224 168"
+            {/* Structural outer funnel side struts connecting wide Fresnel bezel to chined deck */}
+            <line x1="106" y1="130" x2="96" y2="182" stroke="#475569" strokeWidth="1.8" />
+            <line x1="254" y1="130" x2="264" y2="182" stroke="#475569" strokeWidth="1.8" />
+
+            {/* Converging internal optical rays funneling into quartz throat */}
+            {[-52, 0, 52].map((dxTop, i) => {
+              const tx = 180 + dxTop;
+              const bx = 180 + (i - 1) * (throatHalfW * 0.45);
+              return (
+                <line
+                  key={dxTop}
+                  x1={tx}
+                  y1="135"
+                  x2={bx.toFixed(1)}
+                  y2="177"
+                  stroke={focalSpill ? "#fb7185" : "#fbbf24"}
+                  strokeWidth={i === 1 ? "1.4" : "1.0"}
+                  strokeOpacity={focalSpill ? "0.45" : "0.75"}
+                  strokeDasharray={focalSpill ? "3 3" : undefined}
+                />
+              );
+            })}
+
+            {/* Inward-grooved sawtooth Fresnel lens prism teeth */}
+            <polyline
+              points={FRESNEL_TEETH_POINTS}
               fill="none"
               stroke="#bae6fd"
-              strokeWidth="0.9"
-              strokeOpacity="0.55"
+              strokeWidth="1.15"
+              strokeOpacity="0.88"
             />
 
-            {/* Quartz Receiver Window */}
+            {/* Flat horizontal aluminum Fresnel aperture bezel plate (centered at y = 128) */}
             <rect
-              x="148"
-              y="174"
-              width="64"
-              height="8"
-              rx="2"
+              x="104"
+              y="125"
+              width="152"
+              height="5"
+              rx="1"
+              fill="#334155"
+              stroke="#94a3b8"
+              strokeWidth="1.2"
+            />
+
+            {/* 4. Wide Angular Chined NOAA-Style Floatation Hull (y = 182 .. 240) */}
+            <polygon
+              points="82,182 278,182 284,202 238,240 122,240 76,202"
+              fill="url(#hullSponsonGrad)"
+              stroke="#64748b"
+              strokeWidth="1.6"
+            />
+            {/* Internal diagonal structural gusset ribs in port & starboard sponsons */}
+            <g stroke="#475569" strokeWidth="1.1" strokeOpacity="0.85">
+              <line x1="82" y1="202" x2="122" y2="184" />
+              <line x1="82" y1="202" x2="122" y2="238" />
+              <line x1="76" y1="202" x2="122" y2="202" />
+              <line x1="278" y1="202" x2="238" y2="184" />
+              <line x1="278" y1="202" x2="238" y2="238" />
+              <line x1="284" y1="202" x2="238" y2="202" />
+            </g>
+            {/* Flush port seawater intake screen louvers below waterline */}
+            <g stroke="#38bdf8" strokeWidth="1.2" strokeOpacity="0.8">
+              <line x1="103" y1="224" x2="113" y2="232" />
+              <line x1="106" y1="221" x2="116" y2="229" />
+              <line x1="109" y1="218" x2="119" y2="226" />
+            </g>
+
+            {/* Flush Quartz Receiver Window seated directly in deck bulkhead (zero gap) */}
+            <rect
+              x={180 - throatHalfW}
+              y="177"
+              width={throatHalfW * 2}
+              height="6"
+              rx="1"
               fill="#e0f2fe"
-              fillOpacity="0.75"
+              fillOpacity="0.85"
               stroke="#38bdf8"
-              strokeWidth="1"
+              strokeWidth="1.1"
             />
 
-            {/* Buoyancy Collar / Floatation Ring */}
+            {/* 5. Central Double-Walled MED Cascade Pressure Casing (sharp industrial corners) */}
             <rect
-              x="114"
+              x="122"
               y="184"
-              width="132"
-              height="20"
-              rx="6"
-              fill="#1e293b"
-              stroke="#475569"
-              strokeWidth="1.5"
-            />
-
-            {/* Outer Insulated Spar Column Housing */}
-            <rect
-              x="130"
-              y="198"
-              width="100"
-              height="218"
-              rx="8"
-              fill="#0f172a"
+              width="116"
+              height="204"
+              rx="2"
+              fill="#0b1325"
               stroke="#64748b"
               strokeWidth="1.8"
             />
+            {/* Port & Starboard vacuum-jacket / distillate manifold side rails */}
+            <rect
+              x="122"
+              y="186"
+              width="7"
+              height="200"
+              fill="#1e293b"
+              stroke="#475569"
+              strokeWidth="0.9"
+            />
+            <rect
+              x="231"
+              y="186"
+              width="7"
+              height="200"
+              fill="#1e293b"
+              stroke="#475569"
+              strokeWidth="0.9"
+            />
 
-            {/* Dynamically Rendered 1..N Stacked MED Stages */}
+            {/* Dynamically Rendered 1..N Stacked Opaque MED Stages */}
             {stages.map((st, idx) => {
               const y = stackTop + idx * (stageH + gap);
               const fill = tempToStageFill(st.t_c_peak);
@@ -292,22 +441,30 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
                   ? "#fcd34d"
                   : isLimiting
                     ? "#e2e8f0"
-                    : "rgba(15,23,42,0.75)";
+                    : "rgba(15,23,42,0.85)";
               const showText = stageH >= 13;
 
               return (
                 <g key={st.stage_index}>
                   <rect
-                    x="136"
+                    x="132"
                     y={y}
-                    width="88"
+                    width="96"
                     height={stageH}
-                    rx="3"
+                    rx="1.5"
                     fill={fill}
                     fillOpacity="0.92"
                     stroke={strokeColor}
                     strokeWidth={isCritical || isWarning ? 1.8 : 0.9}
                   />
+                  {/* Stage-1 volumetric carbon-seed stipples under the quartz window */}
+                  {idx === 0 && stageH >= 14 && (
+                    <g fill="#020617" fillOpacity="0.45">
+                      {[146, 158, 170, 182, 194, 206, 216].map((cx) => (
+                        <circle key={cx} cx={cx} cy={y + 3.2} r="1.1" />
+                      ))}
+                    </g>
+                  )}
                   {showText && (
                     <text
                       x="180"
@@ -324,74 +481,123 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
                   )}
                   {(isCritical || isWarning || st.alkaline_scale_advisory) && (
                     <circle
-                      cx="228"
+                      cx="234.5"
                       cy={y + stageH / 2}
-                      r="3.5"
+                      r="3.2"
                       fill={isCritical ? "#f43f5e" : "#f59e0b"}
                       stroke="#020617"
-                      strokeWidth="1"
+                      strokeWidth="0.9"
                     />
                   )}
                 </g>
               );
             })}
 
-            {/* Submerged Wave-Assisted Cooling Fins */}
-            {[398, 410, 422, 434].map((fy) => (
-              <g key={fy}>
-                <polygon
-                  points={`130,${fy} 104,${fy + 4} 130,${fy + 8}`}
-                  fill="#0284c7"
-                  fillOpacity="0.7"
-                  stroke="#38bdf8"
-                  strokeWidth="0.9"
-                />
-                <polygon
-                  points={`230,${fy} 256,${fy + 4} 230,${fy + 8}`}
-                  fill="#0284c7"
-                  fillOpacity="0.7"
-                  stroke="#38bdf8"
-                  strokeWidth="0.9"
-                />
-              </g>
-            ))}
+            {/* 6. Submerged Tapered Finned Hull Condenser Sump (y = 388 .. 432) */}
+            {/* Sharp horizontal machined condenser plate fins bonded flush to tapered sump wall */}
+            {[392, 399, 406, 413, 420, 427].map((fy, i) => {
+              const wallInset = ((fy - 388) / 44) * 24;
+              const outerTipInset = i * 2.2;
+              const portOuterX = 96 + outerTipInset;
+              const portInnerX = 122 + wallInset + 2;
+              const stbdInnerX = 238 - wallInset - 2;
+              const stbdOuterX = 264 - outerTipInset;
+              return (
+                <g key={fy}>
+                  <rect
+                    x={portOuterX.toFixed(1)}
+                    y={fy}
+                    width={(portInnerX - portOuterX).toFixed(1)}
+                    height="2.8"
+                    rx="0.5"
+                    fill="#0284c7"
+                    stroke="#38bdf8"
+                    strokeWidth="0.7"
+                  />
+                  <rect
+                    x={stbdInnerX.toFixed(1)}
+                    y={fy}
+                    width={(stbdOuterX - stbdInnerX).toFixed(1)}
+                    height="2.8"
+                    rx="0.5"
+                    fill="#0284c7"
+                    stroke="#38bdf8"
+                    strokeWidth="0.7"
+                  />
+                </g>
+              );
+            })}
 
-            {/* Ballast Heave Plate */}
-            <rect
-              x="148"
-              y="416"
-              width="64"
-              height="32"
-              rx="6"
-              fill="#1e293b"
-              stroke="#475569"
-              strokeWidth="1.5"
-            />
-            <rect
-              x="116"
-              y="448"
-              width="128"
-              height="9"
-              rx="4"
-              fill="#334155"
+            {/* Tapered trapezoidal hull condenser sump */}
+            <polygon
+              points="122,388 238,388 214,432 146,432"
+              fill="#17253d"
               stroke="#64748b"
-              strokeWidth="1.2"
+              strokeWidth="1.6"
             />
             <text
               x="180"
-              y="436"
+              y="413"
               textAnchor="middle"
               fill="#cbd5e1"
               fontSize="8.5"
+              fontWeight="600"
               fontFamily="monospace"
             >
               Hull Condenser
             </text>
 
-            {/* Focal Target Dot at exact local vertex (180, 146) */}
+            {/* 7. Open Diagonal Steel Truss Frame & Thin Sharp-Edged Heave Plate */}
+            <g stroke="#64748b" strokeWidth="1.8" strokeLinecap="square">
+              <line x1="148" y1="432" x2="108" y2="456" />
+              <line x1="212" y1="432" x2="252" y2="456" />
+              <line x1="180" y1="432" x2="180" y2="456" />
+            </g>
+            <g stroke="#475569" strokeWidth="1.2">
+              <line x1="148" y1="432" x2="180" y2="456" />
+              <line x1="212" y1="432" x2="180" y2="456" />
+            </g>
+            <rect
+              x="98"
+              y="456"
+              width="164"
+              height="5"
+              rx="1"
+              fill="#334155"
+              stroke="#94a3b8"
+              strokeWidth="1.1"
+            />
+
+            {/* Mooring Padeye Shackle & Catenary Mooring Line */}
+            <circle
+              cx="180"
+              cy="464.5"
+              r="3.2"
+              fill="none"
+              stroke="#94a3b8"
+              strokeWidth="1.4"
+            />
+            <path
+              d="M 180 468 Q 181 479 185 490"
+              fill="none"
+              stroke="#64748b"
+              strokeWidth="1.4"
+              strokeDasharray="3 3"
+            />
+            <text
+              x="191"
+              y="484"
+              fill="#64748b"
+              fontSize="8"
+              fontFamily="monospace"
+            >
+              Mooring
+            </text>
+
+            {/* Exact Focal Target Dot at Flat Fresnel Aperture Center (180, 128) */}
             <circle
               cx={pivotX}
-              cy={domeFocalLocalY}
+              cy={apertureFocalLocalY}
               r="2.8"
               fill={focalSpill ? "#fda4af" : "#67e8f9"}
               stroke="#020617"
@@ -400,22 +606,22 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
           </g>
 
           {/* Collimated Incoming Solar Beam Rays terminating at exact rotated focal vertex (apX, apY) */}
-          {[-24, 24].map((dxRay) => (
+          {[-26, 26].map((dxRay) => (
             <line
               key={dxRay}
               x1={(apX + dxRay).toFixed(2)}
-              y1="26"
+              y1="22"
               x2={(apX + dxRay).toFixed(2)}
-              y2={(apY - 12).toFixed(2)}
+              y2={(apY - 10).toFixed(2)}
               stroke="#fbbf24"
               strokeWidth="1.15"
-              strokeOpacity="0.38"
+              strokeOpacity="0.36"
               strokeDasharray="5 4"
             />
           ))}
           <line
             x1={apX.toFixed(2)}
-            y1="26"
+            y1="22"
             x2={apX.toFixed(2)}
             y2={apY.toFixed(2)}
             stroke="#fbbf24"
@@ -430,7 +636,7 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
         </svg>
       </div>
 
-      {/* Bottom Non-Overlapping Hull Condenser Stat Chips (replaces cramped SVG overlay box) */}
+      {/* Bottom Non-Overlapping Hull Condenser Stat Chips */}
       <div className="mb-2 grid grid-cols-2 gap-1.5 font-mono-num text-[11px]">
         <div className="rounded-md border border-sky-500/35 bg-sky-950/30 px-2.5 py-1.5 flex items-center justify-between gap-2">
           <span className="text-[10px] text-sky-300">U_hull,eff</span>
