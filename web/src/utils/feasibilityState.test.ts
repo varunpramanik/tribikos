@@ -2,6 +2,7 @@ import type {
   FeasibilityOptions,
   FeasibilityVerdict,
   PhysicalFeasibilityResponse,
+  SealHydraulicsAdvisory,
   SimulationConfig,
 } from "../types/api.ts";
 import {
@@ -60,8 +61,20 @@ const BASE_OPTIONS: FeasibilityOptions = {
 };
 
 function stubResponse(verdict: FeasibilityVerdict): PhysicalFeasibilityResponse {
+  const seal_advisory: SealHydraulicsAdvisory = {
+    seal_mode: "gravity_loop_seal",
+    verification_status: "PASSIVE_LOOP_UNVERIFIED",
+    pressure_and_routing_verified: false,
+    max_single_module_static_head_m: 0.62,
+    max_single_module_static_head_kpa: 6.23,
+    snapshot_max_delta_p_kpa: null,
+    snapshot_required_static_head_m: null,
+    snapshot_head_shortfall_flag: false,
+    note: "Passive loop-seal pressure capacity and U-leg routing are unverified in M5.",
+  };
   return {
     overall_verdict: verdict,
+    seal_advisory,
   } as unknown as PhysicalFeasibilityResponse;
 }
 

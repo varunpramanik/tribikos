@@ -940,3 +940,71 @@ def test_suite7_seal_hydraulics_advisory_and_unclamped_fluid_depths() -> None:
     assert s2_liq.z_cm_m == pytest.approx(s2_liq.z_bottom_m + 0.5 * h_fluid_2_expected, rel=1e-12)
 
 
+def test_suite7_signoff_followups_cautious_reason_seal_status_and_adjacent_snapshot() -> None:
+    """Verify M5-S1 follow-ups: cautious UNDETERMINED copy, SealVerificationStatus & strict len."""
+    from tribikos.physics import SealVerificationStatus
+
+    sd = get_preset("san_diego_clear_summer")
+
+    # Follow-Up 1: N=9, ballast_z_offset_m=0.661 has interval dependency widening (cert_hi > 0),
+    # so UNDETERMINED copy must stay cautious (never claim every constraint is realizable)
+    r_widen = evaluate_physical_feasibility(
+        sd.model_copy(update={"n_stages": 9}),
+        assumptions=PackagingAssumptions(ballast_z_offset_m=0.661),
+    )
+    assert r_widen.overall_verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_widen.fit_check.reason.startswith(
+        "No sampled design fits. The current bounds cannot rule out a fit between samples."
+    )
+    if r_widen.mass_balance_check.verdict is FeasibilityVerdict.UNDETERMINED:
+        assert r_widen.mass_balance_check.reason.startswith(
+            "No sampled design balances. The current bounds cannot rule out a balanced loading"
+        )
+    assert r_widen.stability_check.verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_widen.stability_check.reason == (
+        "No contained, balanced sample found (GM withheld on invalid samples). "
+        "The current bounds cannot rule out a balanced loading between samples."
+    )
+
+    # Follow-Up 2: Distinguish 1-stage NOT_APPLICABLE, assumed mechanical trap, & passive loop
+    r_n1 = evaluate_physical_feasibility(sd.model_copy(update={"n_stages": 1}))
+    assert r_n1.seal_advisory.verification_status is SealVerificationStatus.NOT_APPLICABLE
+    assert r_n1.seal_advisory.pressure_and_routing_verified is False
+
+    r_n6_fo = evaluate_physical_feasibility(sd)
+    assert (
+        r_n6_fo.seal_advisory.verification_status
+        is SealVerificationStatus.ASSUMED_MECHANICAL_TRAP_UNVERIFIED
+    )
+    assert r_n6_fo.seal_advisory.pressure_and_routing_verified is False
+    assert "unverified in M5" in r_n6_fo.seal_advisory.note
+
+    cfg_3 = sd.model_copy(update={"n_stages": 3, "aperture_area_m2": 4.0})
+    opts_gls = PackagingAssumptions(stage_seal_mode=StageSealMode.GRAVITY_LOOP_SEAL)
+    r_n3_gls = evaluate_physical_feasibility(cfg_3, assumptions=opts_gls)
+    assert (
+        r_n3_gls.seal_advisory.verification_status
+        is SealVerificationStatus.PASSIVE_LOOP_UNVERIFIED
+    )
+    assert r_n3_gls.seal_advisory.pressure_and_routing_verified is False
+
+    # Follow-Up 3: Never drop invalid elements or pair non-adjacent stages on snapshots
+    for bad_temps in ([350.0, 200.0, 330.0], [350.0, 330.0]):
+        r_bad = evaluate_physical_feasibility(
+            cfg_3, assumptions=opts_gls, stage_vapor_temps_k=bad_temps
+        )
+        assert r_bad.seal_advisory.snapshot_max_delta_p_kpa is None
+        assert r_bad.seal_advisory.snapshot_required_static_head_m is None
+        assert r_bad.seal_advisory.snapshot_head_shortfall_flag is False
+        assert "withheld" in r_bad.seal_advisory.note.lower()
+
+    # Valid complete 3-stage snapshot computes exact adjacent dP (346.19 -> 329.40 -> 310.00 K)
+    r_ok = evaluate_physical_feasibility(
+        cfg_3, assumptions=opts_gls, stage_vapor_temps_k=[346.19, 329.40, 310.00]
+    )
+    assert r_ok.seal_advisory.snapshot_max_delta_p_kpa is not None
+    assert r_ok.seal_advisory.snapshot_required_static_head_m is not None
+    assert r_ok.seal_advisory.snapshot_max_delta_p_kpa > 15.0
+    assert r_ok.seal_advisory.snapshot_head_shortfall_flag is True
+
+

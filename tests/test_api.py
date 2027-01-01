@@ -1531,3 +1531,48 @@ def test_feasibility_astra_counterexample_and_seal_advisory_wiring(
     assert adv_dir["snapshot_required_static_head_m"] == pytest.approx(
         adv_sim["snapshot_required_static_head_m"], rel=1.0e-12
     )
+    assert adv_dir["verification_status"] == "PASSIVE_LOOP_UNVERIFIED"
+    assert adv_dir["pressure_and_routing_verified"] is False
+
+    # Follow-Up 2: 1-stage NOT_APPLICABLE & N=6 float-orifice ASSUMED_MECHANICAL_TRAP_UNVERIFIED
+    r_n1 = client.post("/api/feasibility", json={"config": {**sd_cfg, "n_stages": 1}})
+    assert r_n1.status_code == 200
+    adv_n1 = r_n1.json()["seal_advisory"]
+    assert adv_n1["verification_status"] == "NOT_APPLICABLE"
+    assert adv_n1["pressure_and_routing_verified"] is False
+
+    r_n6_fo = client.post("/api/feasibility", json={"config": sd_cfg})
+    assert r_n6_fo.status_code == 200
+    adv_fo = r_n6_fo.json()["seal_advisory"]
+    assert adv_fo["verification_status"] == "ASSUMED_MECHANICAL_TRAP_UNVERIFIED"
+    assert adv_fo["pressure_and_routing_verified"] is False
+
+    # Follow-Up 3: Out-of-domain middle stage or incomplete vector must withhold snapshot
+    for bad_temps in ([350.0, 200.0, 330.0], [350.0, 330.0]):
+        r_bad = client.post(
+            "/api/feasibility",
+            json={
+                "config": cfg_loop,
+                "options": opts_loop,
+                "stage_vapor_temps_k": bad_temps,
+            },
+        )
+        assert r_bad.status_code == 200
+        adv_bad = r_bad.json()["seal_advisory"]
+        assert adv_bad["snapshot_max_delta_p_kpa"] is None
+        assert adv_bad["snapshot_required_static_head_m"] is None
+        assert adv_bad["snapshot_head_shortfall_flag"] is False
+
+    r_valid_3 = client.post(
+        "/api/feasibility",
+        json={
+            "config": cfg_loop,
+            "options": opts_loop,
+            "stage_vapor_temps_k": [346.19, 329.40, 310.00],
+        },
+    )
+    assert r_valid_3.status_code == 200
+    adv_v3 = r_valid_3.json()["seal_advisory"]
+    assert adv_v3["snapshot_max_delta_p_kpa"] is not None
+    assert adv_v3["snapshot_max_delta_p_kpa"] > 15.0
+    assert adv_v3["snapshot_head_shortfall_flag"] is True

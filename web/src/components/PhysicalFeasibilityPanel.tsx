@@ -628,7 +628,7 @@ export function PhysicalFeasibilityPanel({
             {renderVerdictCard(
               feasibility.fit_check,
               undefined,
-              !feasibility.seal_advisory.pressure_and_routing_verified ? (
+              feasibility.seal_advisory.verification_status === "PASSIVE_LOOP_UNVERIFIED" ? (
                 <div
                   role="status"
                   className={`mt-1.5 rounded border px-2 py-1.5 text-[10px] leading-snug space-y-0.5 ${
@@ -652,7 +652,7 @@ export function PhysicalFeasibilityPanel({
                           className="h-3 w-3 shrink-0 text-amber-300"
                           aria-hidden="true"
                         />
-                        <span>Seal ΔP &amp; Routing Unverified</span>
+                        <span>Passive Loop-Seal ΔP &amp; Routing Unverified</span>
                       </>
                     )}
                     {feasibility.seal_advisory.snapshot_max_delta_p_kpa !== null &&
@@ -666,6 +666,18 @@ export function PhysicalFeasibilityPanel({
                       )}
                   </div>
                   <p className="opacity-90">{feasibility.seal_advisory.note}</p>
+                </div>
+              ) : feasibility.seal_advisory.verification_status ===
+                "ASSUMED_MECHANICAL_TRAP_UNVERIFIED" ? (
+                <div
+                  role="status"
+                  className="mt-1.5 rounded border border-slate-700/80 bg-slate-900/75 px-2 py-1.5 text-[10px] leading-snug text-slate-200 space-y-0.5"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                    <Info className="h-3 w-3 shrink-0 text-sky-300" aria-hidden="true" />
+                    <span>Mechanical Float-Orifice Trap Assumed (Valve Unverified)</span>
+                  </div>
+                  <p className="text-slate-300">{feasibility.seal_advisory.note}</p>
                 </div>
               ) : undefined,
             )}

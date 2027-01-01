@@ -72,6 +72,7 @@ from tribikos.physics.feasibility import (
     ScaleSectionBlock,
     ScaleSectionGeometry,
     SealHydraulicsAdvisory,
+    SealVerificationStatus,
     SparHullGeometry,
     StabilitySummary,
     StageSealMode,
@@ -381,6 +382,7 @@ class SealHydraulicsAdvisoryModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     seal_mode: StageSealMode
+    verification_status: SealVerificationStatus
     pressure_and_routing_verified: bool
     max_single_module_static_head_m: FiniteFloat
     max_single_module_static_head_kpa: FiniteFloat
@@ -687,6 +689,7 @@ def _to_seal_advisory_model(
 ) -> SealHydraulicsAdvisoryModel:
     return SealHydraulicsAdvisoryModel(
         seal_mode=advisory.seal_mode,
+        verification_status=advisory.verification_status,
         pressure_and_routing_verified=advisory.pressure_and_routing_verified,
         max_single_module_static_head_m=advisory.max_single_module_static_head_m,
         max_single_module_static_head_kpa=advisory.max_single_module_static_head_kpa,
@@ -1678,7 +1681,8 @@ def _run_simulate_sync(
             base_resp.run_completed
             and not waterfall.is_partial
             and base_resp.kpis.solver_status_code == int(SolverStatusCode.OK)
-            and len(waterfall.stages) >= 2
+            and len(waterfall.stages) == req.config.n_stages
+            and req.config.n_stages >= 2
         )
         else None
     )

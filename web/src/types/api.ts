@@ -17,6 +17,10 @@ export type OpticalTrackingMode = 0 | 1;
 export type FeasibilityVerdict = "PASS" | "FAIL" | "UNDETERMINED" | "NOT_APPLICABLE";
 export type UncertaintyMode = "interval_box" | "fixed_nominal";
 export type StageSealMode = "float_orifice" | "gravity_loop_seal";
+export type SealVerificationStatus =
+  | "NOT_APPLICABLE"
+  | "ASSUMED_MECHANICAL_TRAP_UNVERIFIED"
+  | "PASSIVE_LOOP_UNVERIFIED";
 export type BallastMaterial = "cast_iron" | "steel_shot" | "concrete" | "lead";
 export type UnknownInputKey =
   | "stage_module_height_m"
@@ -192,6 +196,7 @@ export interface ScaleSectionGeometry {
 
 export interface SealHydraulicsAdvisory {
   seal_mode: StageSealMode;
+  verification_status: SealVerificationStatus;
   pressure_and_routing_verified: boolean;
   max_single_module_static_head_m: number;
   max_single_module_static_head_kpa: number;

@@ -94,6 +94,14 @@ class StageSealMode(StrEnum):
     GRAVITY_LOOP_SEAL = "gravity_loop_seal"
 
 
+class SealVerificationStatus(StrEnum):
+    """Explicit M5 hydraulic-seal verification status distinguishing unverified traps & 1-stage."""
+
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    ASSUMED_MECHANICAL_TRAP_UNVERIFIED = "ASSUMED_MECHANICAL_TRAP_UNVERIFIED"
+    PASSIVE_LOOP_UNVERIFIED = "PASSIVE_LOOP_UNVERIFIED"
+
+
 class BallastMaterial(StrEnum):
     """Solid internal ballast material presets with realistic packed densities."""
 
@@ -742,9 +750,10 @@ class StabilitySummary:
 
 @dataclass(frozen=True, slots=True)
 class SealHydraulicsAdvisory:
-    """Inter-stage seal hydraulic head & U-leg routing advisory (unverified in M5 for loop seal)."""
+    """Inter-stage seal hydraulic head & U-leg routing advisory (unverified in M5)."""
 
     seal_mode: StageSealMode
+    verification_status: SealVerificationStatus
     pressure_and_routing_verified: bool
     max_single_module_static_head_m: float
     max_single_module_static_head_kpa: float
@@ -2426,23 +2435,33 @@ def _build_seal_advisory(
         else STAGE_HEIGHT_PRESETS[mode].high
     )
     max_head_kpa = hydro.rho_sw_kg_m3 * G_M_PER_S2 * h_max / 1000.0
-    verified = not (mode is StageSealMode.GRAVITY_LOOP_SEAL and config.n_stages >= 2)
+
+    if config.n_stages == 1:
+        verification_status = SealVerificationStatus.NOT_APPLICABLE
+    elif mode is StageSealMode.GRAVITY_LOOP_SEAL:
+        verification_status = SealVerificationStatus.PASSIVE_LOOP_UNVERIFIED
+    else:
+        verification_status = SealVerificationStatus.ASSUMED_MECHANICAL_TRAP_UNVERIFIED
+
+    # M5 does not verify inter-stage pressure-seal valve/orifice or passive U-leg hydraulics
+    verified = False
 
     snap_dp_kpa: float | None = None
     snap_req_head_m: float | None = None
+    snapshot_withheld = False
     if stage_vapor_temps_k is not None and config.n_stages >= 2:
-        valid_temps = [
-            float(t)
-            for t in stage_vapor_temps_k
-            if math.isfinite(float(t)) and 275.15 <= float(t) <= 410.15
-        ]
-        if len(valid_temps) >= 2:
+        raw_temps = [float(t) for t in stage_vapor_temps_k]
+        if len(raw_temps) == config.n_stages and all(
+            math.isfinite(t) and 275.15 <= t <= 410.15 for t in raw_temps
+        ):
             max_dp_pa = max(
                 max(0.0, p_sat_w(t_i) - p_sat_w(t_ip1))
-                for t_i, t_ip1 in zip(valid_temps, valid_temps[1:], strict=False)
+                for t_i, t_ip1 in zip(raw_temps, raw_temps[1:], strict=False)
             )
             snap_dp_kpa = max_dp_pa / 1000.0
             snap_req_head_m = max_dp_pa / (hydro.rho_sw_kg_m3 * G_M_PER_S2)
+        else:
+            snapshot_withheld = True
 
     shortfall = bool(
         mode is StageSealMode.GRAVITY_LOOP_SEAL
@@ -2468,22 +2487,29 @@ def _build_seal_advisory(
                 "all-day pressure-seal adequacy."
             )
         else:
+            withheld_suffix = (
+                " (Supplied temperature snapshot was incomplete or out of [275.15, 410.15] K "
+                "domain and was withheld rather than pairing non-adjacent stages.)"
+                if snapshot_withheld
+                else ""
+            )
             note = (
                 f"Advisory — gravity loop-seal pressure capacity & external U-leg routing are "
                 f"unverified in M5: 0.55-0.70 m is an assumed geometric stage envelope "
                 f"(max ~{max_head_kpa:.2f} kPa single-module static head); inter-stage vapor dP "
-                "must be verified separately against transient thermal states."
+                f"must be verified separately against transient thermal states.{withheld_suffix}"
             )
     elif config.n_stages == 1:
         note = "Single-stage configuration requires no inter-stage vapor/brine hydraulic seal."
     else:
         note = (
-            "Mechanical float-orifice inter-stage trap assumed for geometric height screening "
-            "(detailed orifice/float valve sizing deferred to hardware design)."
+            "Mechanical float-orifice inter-stage trap assumed for geometric height screening; "
+            "orifice/float valve pressure capacity and condensate routing are unverified in M5."
         )
 
     return SealHydraulicsAdvisory(
         seal_mode=mode,
+        verification_status=verification_status,
         pressure_and_routing_verified=verified,
         max_single_module_static_head_m=h_max,
         max_single_module_static_head_kpa=max_head_kpa,
@@ -2858,9 +2884,7 @@ def evaluate_physical_feasibility(
         fit_verdict = FeasibilityVerdict.UNDETERMINED
         if fit_margin_env.high < -1.0e-12:
             fit_reason_str = (
-                "No sampled corner satisfied all geometric fit limits simultaneously, "
-                "but every individual constraint remains feasible somewhere in the uncertainty "
-                "box (opposing constraint trade-off leaves interior feasibility unexcluded). "
+                "No sampled design fits. The current bounds cannot rule out a fit between samples. "
                 f"Worst corner ({worst_fit.fit_margin_m:+.3f} m): {worst_fit.fit_reason}"
             )
         elif worst_fit.fit_limiting != nominal_res.fit_limiting:
@@ -2890,6 +2914,7 @@ def evaluate_physical_feasibility(
     else:
         worst_mass = nominal_res
     all_balanced = nominal_res.mass_balanced and bool(np.all(vec.mass_balanced))
+    any_balanced = nominal_res.mass_balanced or bool(np.any(vec.mass_balanced))
     mass_cert_pass = (
         cert.c_overweight_kg.lo >= -1.0e-12
         and cert.c_avail_bay_m.lo >= -1.0e-12
@@ -2914,7 +2939,13 @@ def evaluate_physical_feasibility(
             mass_reason_str = worst_mass.mass_reason
     else:
         mass_verdict = FeasibilityVerdict.UNDETERMINED
-        if worst_mass.mass_limiting != nominal_res.mass_limiting:
+        if not any_balanced:
+            mass_reason_str = (
+                "No sampled design balances. The current bounds cannot rule out a balanced loading "
+                f"between samples. Worst corner ({worst_mass.mass_margin_kg:+.1f} kg): "
+                f"{worst_mass.mass_reason}"
+            )
+        elif worst_mass.mass_limiting != nominal_res.mass_limiting:
             mass_reason_str = (
                 f"Worst corner ({worst_mass.mass_margin_kg:+.1f} kg): {worst_mass.mass_reason} "
                 f"· Nominal ({nominal_res.mass_margin_kg:+.1f} kg): {nominal_res.mass_reason}"
@@ -2968,8 +2999,8 @@ def evaluate_physical_feasibility(
         gm_eff_env = None
         stab_limiting = worst_fit.fit_limiting
         stab_reason = (
-            "No contained, balanced corner sample found (GM withheld on invalid samples), and "
-            "certified interval bounds do not exclude an interior balanced loading."
+            "No contained, balanced sample found (GM withheld on invalid samples). "
+            "The current bounds cannot rule out a balanced loading between samples."
         )
     else:
         zg_valid = vec.z_g_m[vec.hydro_valid]
@@ -3350,6 +3381,7 @@ __all__ = [
     "M4_REFERENCE_I55_KG_M2",
     "FeasibilityVerdict",
     "StageSealMode",
+    "SealVerificationStatus",
     "BallastMaterial",
     "UncertainRange",
     "UncertainScalar",

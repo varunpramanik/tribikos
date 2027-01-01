@@ -308,13 +308,22 @@ export default function App() {
       feasAbortRef.current = controller;
 
       const curSim = simulationRef.current;
-      const matchingSnapshotTemps =
+      const candidateStages =
         curSim !== null &&
         curSim.run_completed &&
         curSim.kpis.solver_status_code === 0 &&
-        curSim.stage_waterfall.stages.length >= 2 &&
+        reqConfig.n_stages >= 2 &&
+        curSim.stage_waterfall.stages.length === reqConfig.n_stages &&
         JSON.stringify(curSim.config) === JSON.stringify(reqConfig)
-          ? curSim.stage_waterfall.stages.map((s) => s.t_v_k_peak)
+          ? curSim.stage_waterfall.stages
+          : null;
+      const matchingSnapshotTemps =
+        candidateStages !== null &&
+        candidateStages.every(
+          (s) =>
+            Number.isFinite(s.t_v_k_peak) && s.t_v_k_peak >= 275.15 && s.t_v_k_peak <= 410.15,
+        )
+          ? candidateStages.map((s) => s.t_v_k_peak)
           : undefined;
 
       void postFeasibility(
