@@ -4,26 +4,38 @@ import {
   deleteRom,
   fetchHealth,
   fetchPresets,
+  postFeasibility,
   postRom,
   postSimulate,
   postSweep,
 } from "./api/client";
 import { BuoySchematic } from "./components/BuoySchematic";
 import { ControlRail } from "./components/ControlRail";
+import {
+  PhysicalFeasibilityPanel,
+  type Zone3ViewMode,
+} from "./components/PhysicalFeasibilityPanel";
 import { TelemetryDeck, type TelemetryTabId } from "./components/TelemetryDeck";
 import { TopHeader, type BenchmarkSnapshot } from "./components/TopHeader";
 import { WavePitchExplainerModal } from "./components/WavePitchExplainerModal";
-import type {
-  ActiveROMSummary,
-  EngineName,
-  HealthResponse,
-  HydrodynamicROM,
-  PresetItem,
-  SimulateResponse,
-  SimulationConfig,
-  SweepResponse,
+import {
+  DEFAULT_FEASIBILITY_OPTIONS,
+  type ActiveROMSummary,
+  type EngineName,
+  type FeasibilityOptions,
+  type HealthResponse,
+  type HydrodynamicROM,
+  type PresetItem,
+  type SimulateResponse,
+  type SimulationConfig,
+  type SweepResponse,
 } from "./types/api";
 import type { ImportedBuoyAngles } from "./utils/explainerMath";
+import {
+  buildFeasibilityInputKey,
+  resolveFeasibilityViewState,
+  type EvaluatedFeasibilityRecord,
+} from "./utils/feasibilityState";
 import { configMatchesPreset } from "./utils/format";
 
 const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
@@ -59,7 +71,7 @@ const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
   peak_dhi_w_m2: 110.0,
 };
 
-function sweepFingerprint(
+function thermalSweepFingerprint(
   cfg: SimulationConfig,
   romSummary: ActiveROMSummary | null,
   romRevision: number,
@@ -77,6 +89,26 @@ function sweepFingerprint(
   });
 }
 
+function sweepFingerprint(
+  cfg: SimulationConfig,
+  romSummary: ActiveROMSummary | null,
+  romRevision: number,
+  feasibilityOptions: FeasibilityOptions,
+): string {
+  const { n_stages: _n, concentration_ratio: _c, ...rest } = cfg;
+  return JSON.stringify({
+    rest,
+    romRevision,
+    rom: romSummary
+      ? {
+          revision: romSummary.revision,
+          sha256_short: romSummary.sha256_short,
+        }
+      : null,
+    feasibilityOptions,
+  });
+}
+
 export default function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [presets, setPresets] = useState<PresetItem[]>([]);
@@ -89,6 +121,17 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [isSlowSolve, setIsSlowSolve] = useState(false);
   const [apiError, setApiError] = useState<{ status: number; detail: string } | null>(null);
+
+  // Milestone 5 standalone physical feasibility state (keyed to exact (config, options); never re-runs 24-hr thermal ODE)
+  const [feasibilityOptions, setFeasibilityOptions] = useState<FeasibilityOptions>(
+    DEFAULT_FEASIBILITY_OPTIONS,
+  );
+  const [evaluatedFeasibility, setEvaluatedFeasibility] =
+    useState<EvaluatedFeasibilityRecord | null>(null);
+  const [feasibilityBusy, setFeasibilityBusy] = useState(false);
+  const [feasibilityError, setFeasibilityError] = useState<string | null>(null);
+  const [feasRetryNonce, setFeasRetryNonce] = useState(0);
+  const [zone3View, setZone3View] = useState<Zone3ViewMode>("split");
 
   // Benchmark Both state
   const [isBenchmarking, setIsBenchmarking] = useState(false);
@@ -113,6 +156,14 @@ export default function App() {
   // Request cancellation & monotonic ID guards
   const simAbortRef = useRef<AbortController | null>(null);
   const simReqIdRef = useRef(0);
+  const feasAbortRef = useRef<AbortController | null>(null);
+  const feasReqIdRef = useRef(0);
+  const configRef = useRef<SimulationConfig>(config);
+  configRef.current = config;
+  const feasOptionsRef = useRef<FeasibilityOptions>(feasibilityOptions);
+  feasOptionsRef.current = feasibilityOptions;
+  const simulationRef = useRef<SimulateResponse | null>(simulation);
+  simulationRef.current = simulation;
   const sweepAbortRef = useRef<AbortController | null>(null);
   const sweepReqIdRef = useRef(0);
   const benchAbortRef = useRef<AbortController | null>(null);
@@ -170,7 +221,7 @@ export default function App() {
     return null;
   }, [config, presets]);
 
-  // 2. Debounced /api/simulate with AbortController + monotonic reqId + 500ms slow-solve timer
+  // 2. Debounced /api/simulate (intentionally excludes feasibilityOptions so M5 edits keep thermal run intact)
   useEffect(() => {
     if (!initialized) return;
 
@@ -179,6 +230,10 @@ export default function App() {
       const controller = new AbortController();
       simAbortRef.current = controller;
       const reqId = ++simReqIdRef.current;
+      const startFeasReqId = feasReqIdRef.current;
+      const simConfigUsed = config;
+      const simFeasOptionsUsed = feasOptionsRef.current;
+      const simInputKey = buildFeasibilityInputKey(simConfigUsed, simFeasOptionsUsed);
 
       setIsLoading(true);
       setIsSlowSolve(false);
@@ -188,12 +243,27 @@ export default function App() {
         }
       }, 500);
 
-      void postSimulate({ config, engine }, controller.signal)
+      void postSimulate(
+        { config: simConfigUsed, engine, feasibility_options: simFeasOptionsUsed },
+        controller.signal,
+      )
         .then((res) => {
           if (simReqIdRef.current !== reqId) return;
           window.clearTimeout(slowTimer);
           setSimulation(res);
           setActiveRom(res.optics_wave.active_rom_summary);
+          const currentActiveKey = buildFeasibilityInputKey(
+            configRef.current,
+            feasOptionsRef.current,
+          );
+          if (feasReqIdRef.current === startFeasReqId && simInputKey === currentActiveKey) {
+            setEvaluatedFeasibility({
+              inputKey: simInputKey,
+              response: res.physical_feasibility,
+            });
+            setFeasibilityError(null);
+            setFeasibilityBusy(false);
+          }
           setApiError(null);
           setIsLoading(false);
           setIsSlowSolve(false);
@@ -219,6 +289,75 @@ export default function App() {
     };
   }, [config, engine, romRevision, initialized]);
 
+  // 2b. Lightweight 60 ms debounced standalone /api/feasibility (< 5 ms) on config, feasibilityOptions, or retry
+  useEffect(() => {
+    if (!initialized) return;
+
+    // Synchronously invalidate any in-flight /api/simulate feasibility sync before the 60 ms debounce timer
+    feasAbortRef.current?.abort();
+    const reqId = ++feasReqIdRef.current;
+    const reqConfig = config;
+    const reqOptions = feasibilityOptions;
+    const reqInputKey = buildFeasibilityInputKey(reqConfig, reqOptions);
+
+    setFeasibilityBusy(true);
+    setFeasibilityError(null);
+
+    const timer = window.setTimeout(() => {
+      const controller = new AbortController();
+      feasAbortRef.current = controller;
+
+      const curSim = simulationRef.current;
+      const candidateStages =
+        curSim !== null &&
+        curSim.run_completed &&
+        curSim.kpis.solver_status_code === 0 &&
+        reqConfig.n_stages >= 2 &&
+        curSim.stage_waterfall.stages.length === reqConfig.n_stages &&
+        JSON.stringify(curSim.config) === JSON.stringify(reqConfig)
+          ? curSim.stage_waterfall.stages
+          : null;
+      const matchingSnapshotTemps =
+        candidateStages !== null &&
+        candidateStages.every(
+          (s) =>
+            Number.isFinite(s.t_v_k_peak) && s.t_v_k_peak >= 275.15 && s.t_v_k_peak <= 410.15,
+        )
+          ? candidateStages.map((s) => s.t_v_k_peak)
+          : undefined;
+
+      void postFeasibility(
+        {
+          config: reqConfig,
+          options: reqOptions,
+          ...(matchingSnapshotTemps ? { stage_vapor_temps_k: matchingSnapshotTemps } : {}),
+        },
+        controller.signal,
+      )
+        .then((res) => {
+          if (feasReqIdRef.current !== reqId) return;
+          setEvaluatedFeasibility({ inputKey: reqInputKey, response: res });
+          setFeasibilityError(null);
+          setFeasibilityBusy(false);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || feasReqIdRef.current !== reqId) return;
+          setFeasibilityError(
+            err instanceof ApiError
+              ? `HTTP ${err.status}: ${err.detail}`
+              : err instanceof Error
+                ? err.message
+                : "Feasibility evaluation failed",
+          );
+          setFeasibilityBusy(false);
+        });
+    }, 60);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [config, feasibilityOptions, initialized, feasRetryNonce]);
+
   // Cancel any in-flight benchmark and invalidate speedup badge on config/ROM/engine change or unmount
   useEffect(() => {
     benchAbortRef.current?.abort();
@@ -231,14 +370,19 @@ export default function App() {
   useEffect(() => {
     return () => {
       simAbortRef.current?.abort();
+      feasAbortRef.current?.abort();
       sweepAbortRef.current?.abort();
       benchAbortRef.current?.abort();
     };
   }, []);
 
-  const currentSweepFp = useMemo(
-    () => sweepFingerprint(config, activeRom, romRevision),
+  const thermalSweepFp = useMemo(
+    () => thermalSweepFingerprint(config, activeRom, romRevision),
     [config, activeRom, romRevision],
+  );
+  const currentSweepFp = useMemo(
+    () => sweepFingerprint(config, activeRom, romRevision, feasibilityOptions),
+    [config, activeRom, romRevision, feasibilityOptions],
   );
   const sweepStale = sweepFingerprintVal !== null && sweepFingerprintVal !== currentSweepFp;
 
@@ -265,6 +409,7 @@ export default function App() {
       const stages = opts?.compact ? [1, 6, 12] : undefined;
       const concentrations = opts?.compact ? [2, 6, 12] : undefined;
       const dtS = opts?.compact ? 300.0 : undefined;
+      const optsUsed = feasOptionsRef.current;
 
       setSweepLoading(true);
       setSweepError(null);
@@ -277,6 +422,7 @@ export default function App() {
           concentrations,
           dt_s: dtS,
           num_workers: health?.physical_cores_default ?? 2,
+          feasibility_options: optsUsed,
         },
         controller.signal,
       )
@@ -284,7 +430,7 @@ export default function App() {
           if (sweepReqIdRef.current !== reqId) return;
           setSweep(res);
           setSweepFingerprintVal(
-            sweepFingerprint(config, res.active_rom_summary, romRevision),
+            sweepFingerprint(config, res.active_rom_summary, romRevision, optsUsed),
           );
           setSweepLoading(false);
         })
@@ -303,7 +449,7 @@ export default function App() {
     [config, engine, health?.physical_cores_default, romRevision],
   );
 
-  // Auto-trigger sweep ONCE when Tab 3 opens on a preset in mojo mode (never on slider drag or mid-ROM swap)
+  // Auto-trigger sweep ONCE when Tab 3 opens on a preset in mojo mode (never on M5 option edits, slider drag, or mid-ROM swap)
   useEffect(() => {
     if (
       activeTab === "exergy" &&
@@ -313,9 +459,9 @@ export default function App() {
       (health?.mojo_available ?? true) &&
       activePresetId !== null &&
       !sweepLoading &&
-      autoSweepTriggeredForRef.current !== `${activePresetId}:${currentSweepFp}`
+      autoSweepTriggeredForRef.current !== `${activePresetId}:${thermalSweepFp}`
     ) {
-      autoSweepTriggeredForRef.current = `${activePresetId}:${currentSweepFp}`;
+      autoSweepTriggeredForRef.current = `${activePresetId}:${thermalSweepFp}`;
       runSweep();
     }
   }, [
@@ -325,7 +471,7 @@ export default function App() {
     engine,
     health?.mojo_available,
     activePresetId,
-    currentSweepFp,
+    thermalSweepFp,
     sweepLoading,
     runSweep,
   ]);
@@ -344,8 +490,14 @@ export default function App() {
 
     void (async () => {
       try {
-        const mj = await postSimulate({ config, engine: "mojo" }, controller.signal);
-        const py = await postSimulate({ config, engine: "python" }, controller.signal);
+        const mj = await postSimulate(
+          { config, engine: "mojo", feasibility_options: feasOptionsRef.current },
+          controller.signal,
+        );
+        const py = await postSimulate(
+          { config, engine: "python", feasibility_options: feasOptionsRef.current },
+          controller.signal,
+        );
         if (controller.signal.aborted || benchReqIdRef.current !== reqId) return;
         const speedup = py.solve_time_ms / Math.max(mj.solve_time_ms, 1e-6);
         setBenchmark({
@@ -419,6 +571,18 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handlePatchFeasibilityOptions = useCallback((patch: Partial<FeasibilityOptions>) => {
+    setFeasibilityOptions((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleResetFeasibilityOptions = useCallback(() => {
+    setFeasibilityOptions(DEFAULT_FEASIBILITY_OPTIONS);
+  }, []);
+
+  const handleRetryFeasibility = useCallback(() => {
+    setFeasRetryNonce((n) => n + 1);
+  }, []);
+
   const handleSelectPreset = useCallback((preset: PresetItem) => {
     setConfig(preset.config);
   }, []);
@@ -446,9 +610,38 @@ export default function App() {
     [simulation],
   );
 
+  // Strictly key M5 feasibility display to active (config, feasibilityOptions) — never fall back to stale SimulateResponse
+  const feasibilityView = useMemo(
+    () =>
+      resolveFeasibilityViewState(
+        evaluatedFeasibility,
+        config,
+        feasibilityOptions,
+        feasibilityBusy || !initialized,
+      ),
+    [evaluatedFeasibility, config, feasibilityOptions, feasibilityBusy, initialized],
+  );
+
+  const mainGridClass =
+    zone3View === "thermal"
+      ? "grid grid-cols-1 lg:grid-cols-[minmax(310px,384px)_1fr] min-h-0 min-w-0 lg:overflow-hidden"
+      : zone3View === "packaging"
+        ? "grid grid-cols-1 lg:grid-cols-[minmax(360px,460px)_1fr] min-h-0 min-w-0 lg:overflow-hidden"
+        : "grid grid-cols-1 lg:grid-cols-[minmax(330px,390px)_1fr] xl:grid-cols-[minmax(268px,295px)_minmax(328px,368px)_minmax(475px,1fr)] min-h-0 min-w-0 xl:overflow-hidden";
+
+  const shellOverflowClass =
+    zone3View === "split"
+      ? "flex min-h-dvh xl:h-dvh xl:overflow-hidden flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]"
+      : "flex min-h-dvh lg:h-dvh lg:overflow-hidden flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]";
+
+  const bodyOverflowClass =
+    zone3View === "split"
+      ? "grid flex-1 grid-cols-1 lg:grid-cols-[276px_1fr] min-h-0 xl:overflow-hidden"
+      : "grid flex-1 grid-cols-1 lg:grid-cols-[276px_1fr] min-h-0 lg:overflow-hidden";
+
   return (
-    <div className="flex min-h-dvh lg:h-dvh lg:overflow-hidden flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Zone 1: Top Header & Primary KPI Strip (pinned on desktop >= 1024px) */}
+    <div className={shellOverflowClass}>
+      {/* Zone 1: Top Header & Primary KPI Strip */}
       <TopHeader
         health={health}
         engine={engine}
@@ -457,6 +650,8 @@ export default function App() {
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
         simulation={simulation}
+        feasibility={feasibilityView.currentFeasibility}
+        feasibilityStatus={feasibilityView.headerStatus}
         isLoading={isLoading}
         isSlowSolve={isSlowSolve}
         isBenchmarking={isBenchmarking}
@@ -466,8 +661,8 @@ export default function App() {
         apiError={apiError}
       />
 
-      {/* Zones 2, 3 & 4: Bounded Desktop 3-Column Engineering Workbench */}
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[292px_1fr] min-h-0 lg:overflow-hidden">
+      {/* Zones 2, 3 & 4: Bounded Desktop Engineering Workbench */}
+      <div className={bodyOverflowClass}>
         {/* Zone 2: Left Control Rail */}
         <ControlRail
           config={config}
@@ -479,13 +674,38 @@ export default function App() {
           onResetRom={handleResetRom}
         />
 
-        {/* Zone 3 + Zone 4 inside semantic <main> landmark */}
-        <main className="grid grid-cols-1 lg:grid-cols-[minmax(310px,384px)_1fr] min-h-0 min-w-0 lg:overflow-hidden">
-          {/* Zone 3: Center Interactive Buoy Schematic */}
-          <BuoySchematic
-            simulation={simulation}
-            onOpenExplainer={() => setExplainerOpen(true)}
-          />
+        {/* Zone 3 (Thermal / To-Scale M5 / Split) + Zone 4 inside semantic <main> landmark */}
+        <main className={mainGridClass}>
+          {(zone3View === "thermal" || zone3View === "split") && (
+            <BuoySchematic
+              simulation={simulation}
+              onOpenExplainer={() => setExplainerOpen(true)}
+              zone3View={zone3View}
+              onZone3ViewChange={setZone3View}
+              m4RaoReferenceOnly={
+                feasibilityView.currentFeasibility?.m4_rao_reference_only ?? false
+              }
+              m4RaoReferenceReason={
+                feasibilityView.currentFeasibility?.m4_rao_reference_reason ?? ""
+              }
+            />
+          )}
+
+          {(zone3View === "packaging" || zone3View === "split") && (
+            <PhysicalFeasibilityPanel
+              feasibility={feasibilityView.currentFeasibility}
+              stalePreviewFeasibility={feasibilityView.stalePreviewFeasibility}
+              headerStatus={feasibilityView.headerStatus}
+              options={feasibilityOptions}
+              busy={feasibilityBusy}
+              error={feasibilityError}
+              zone3View={zone3View}
+              onZone3ViewChange={setZone3View}
+              onPatchOptions={handlePatchFeasibilityOptions}
+              onResetOptions={handleResetFeasibilityOptions}
+              onRetry={handleRetryFeasibility}
+            />
+          )}
 
           {/* Zone 4: Right Telemetry Deck (3 Accessible Tabs) */}
           <TelemetryDeck

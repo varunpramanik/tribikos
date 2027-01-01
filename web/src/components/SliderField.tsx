@@ -153,6 +153,12 @@ export function SliderField({
         value={clamped}
         aria-valuetext={`${formattedVal} ${unit}`}
         style={sliderStyle}
+        onPointerDown={() => {
+          window.getSelection()?.removeAllRanges();
+        }}
+        onFocus={() => {
+          window.getSelection()?.removeAllRanges();
+        }}
         onChange={(e) => {
           const next = Number(e.target.value);
           if (Number.isFinite(next)) {

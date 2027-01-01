@@ -21,10 +21,10 @@ interface TelemetryDeckProps {
   onSelectOperatingPoint: (nStages: number, concRatio: number) => void;
 }
 
-const TABS: Array<{ id: TelemetryTabId; label: string; shortLabel: string }> = [
-  { id: "diurnal", label: "24-Hr Diurnal Dynamics", shortLabel: "Diurnal" },
-  { id: "cascade", label: "Stage Cascade Waterfall", shortLabel: "Cascade" },
-  { id: "exergy", label: "Exergy Losses & 2D Trade-Space", shortLabel: "Exergy & 2D" },
+const TABS: Array<{ id: TelemetryTabId; label: string; fullLabel: string }> = [
+  { id: "diurnal", label: "24-Hr Diurnal", fullLabel: "24-Hr Diurnal Dynamics" },
+  { id: "cascade", label: "Stage Waterfall", fullLabel: "Stage Cascade Waterfall" },
+  { id: "exergy", label: "Exergy & 2D Sweep", fullLabel: "Exergy Losses & 2D Trade-Space" },
 ];
 
 export function TelemetryDeck({
@@ -72,7 +72,7 @@ export function TelemetryDeck({
       <div
         role="tablist"
         aria-label="Telemetry views"
-        className="flex items-center gap-1 overflow-x-auto border-b border-slate-800/90 bg-[#0b1222]/90 px-3 pt-1.5"
+        className="grid grid-cols-3 gap-1 min-w-0 border-b border-slate-800/90 bg-[#0b1222]/90 px-2 pt-1.5"
       >
         {TABS.map((tab, idx) => {
           const selected = activeTab === tab.id;
@@ -88,16 +88,25 @@ export function TelemetryDeck({
               aria-selected={selected}
               aria-controls={`telemetry-panel-${tab.id}`}
               tabIndex={selected ? 0 : -1}
+              title={tab.fullLabel}
               onClick={() => onTabChange(tab.id)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
-              className={`tribikos-tab inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors min-h-[36px] ${
+              className={`tribikos-tab inline-flex min-w-0 items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium transition-colors min-h-[34px] ${
                 selected ? "text-cyan-200" : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              {tab.id === "diurnal" && <Activity className="h-3.5 w-3.5" aria-hidden="true" />}
-              {tab.id === "cascade" && <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />}
-              {tab.id === "exergy" && <Flame className="h-3.5 w-3.5" aria-hidden="true" />}
-              <span>{tab.label}</span>
+              {tab.id === "diurnal" && (
+                <Activity className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              {tab.id === "cascade" && (
+                <BarChart3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              {tab.id === "exergy" && (
+                <Flame className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate" title={tab.fullLabel}>
+                {tab.label}
+              </span>
             </button>
           );
         })}

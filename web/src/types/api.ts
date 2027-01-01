@@ -14,10 +14,238 @@ export type CenterRayAlignmentRegime =
 
 export type OpticalTrackingMode = 0 | 1;
 
+export type FeasibilityVerdict = "PASS" | "FAIL" | "UNDETERMINED" | "NOT_APPLICABLE";
+export type UncertaintyMode = "interval_box" | "fixed_nominal";
+export type StageSealMode = "float_orifice" | "gravity_loop_seal";
+export type SealVerificationStatus =
+  | "NOT_APPLICABLE"
+  | "ASSUMED_MECHANICAL_TRAP_UNVERIFIED"
+  | "PASSIVE_LOOP_UNVERIFIED";
+export type BallastMaterial = "cast_iron" | "steel_shot" | "concrete" | "lead";
+export type UnknownInputKey =
+  | "stage_module_height_m"
+  | "ballast_density_kg_m3"
+  | "dome_areal_mass_kg_m2"
+  | "insulation_thickness_m";
+
 export const RHO_DISTILLATE_REF_KG_M3 = 998.2336;
 export const T_REF_K = 273.15;
 export const U_WALL_FILMWISE_W_M2_K = 2200.0;
 export const U_WALL_DROPWISE_W_M2_K = 5200.0;
+
+export interface FeasibilityOptions {
+  uncertainty_mode: UncertaintyMode;
+  stage_seal_mode: StageSealMode;
+  ballast_material: BallastMaterial;
+  ballast_z_offset_m: number;
+  retained_product_mass_kg: number;
+  free_surface_baffle_count: number;
+  unknown_inputs: UnknownInputKey[];
+}
+
+export const DEFAULT_FEASIBILITY_OPTIONS: FeasibilityOptions = {
+  uncertainty_mode: "interval_box",
+  stage_seal_mode: "float_orifice",
+  ballast_material: "cast_iron",
+  ballast_z_offset_m: 0.0,
+  retained_product_mass_kg: 0.0,
+  free_surface_baffle_count: 1,
+  unknown_inputs: [],
+};
+
+export interface FeasibilityRequest {
+  config: SimulationConfig;
+  options: FeasibilityOptions;
+  stage_vapor_temps_k?: number[] | null;
+}
+
+export interface UncertainScalar {
+  low: number;
+  nominal: number;
+  high: number;
+  unit: string;
+}
+
+export interface CheckVerdict {
+  name: string;
+  verdict: FeasibilityVerdict;
+  margin: UncertainScalar | null;
+  limiting_component: string;
+  reason: string;
+}
+
+export interface SparHullGeometry {
+  collar_radius_m: number;
+  collar_draft_m: number;
+  spar_radius_m: number;
+  spar_bottom_depth_m: number;
+  plate_radius_m: number;
+  plate_bottom_depth_m: number;
+  freeboard_height_m: number;
+  collar_diameter_m: number;
+  spar_diameter_m: number;
+  plate_diameter_m: number;
+  spar_length_m: number;
+  plate_thickness_m: number;
+  collar_total_height_m: number;
+}
+
+export interface HullHydrostatics {
+  rho_sw_kg_m3: number;
+  v_collar_m3: number;
+  v_spar_m3: number;
+  v_plate_m3: number;
+  v_disp_m3: number;
+  m_disp_kg: number;
+  z_b_m: number;
+  i_wp_m4: number;
+  bm_m: number;
+  z_m_m: number;
+}
+
+export interface M4HydrostaticFixture {
+  hydrostatics: HullHydrostatics;
+  assumed_z_g_m: number;
+  gm_uncorrected_m: number;
+  note: string;
+}
+
+export interface AreaComparison {
+  aperture_area_m2: number;
+  aperture_diameter_m: number;
+  collar_outer_diameter_m: number;
+  radial_overhang_m: number;
+  overhang_area_m2: number;
+  receiver_area_m2: number;
+  receiver_window_diameter_m: number;
+  receiver_window_thickness_m: number;
+  spar_gross_diameter_m: number;
+  spar_gross_area_m2: number;
+  spar_usable_diameter_m: number;
+  spar_usable_area_m2: number;
+  collar_usable_diameter_m: number;
+  collar_usable_area_m2: number;
+  spar_receiver_gross_margin_m: number;
+  spar_receiver_usable_margin_m: number;
+  spar_receiver_fits: boolean;
+  collar_receiver_radial_margin_m: number;
+  collar_receiver_axial_margin_m: number;
+  a_wall_m2: number;
+  a_wall_excess_m2: number;
+  folded_hx_extra_height_per_stage_m: number;
+}
+
+export interface ComponentMassEntry {
+  name: string;
+  category: "dry" | "operating_liquid" | "ballast";
+  mass_kg: number;
+  z_bottom_m: number;
+  z_top_m: number;
+  z_cm_m: number;
+  origin: string;
+}
+
+export interface MassBudgetSummary {
+  displaced_mass_kg: number;
+  dry_mass_kg: UncertainScalar | null;
+  operating_liquid_mass_kg: UncertainScalar | null;
+  unballasted_operating_mass_kg: UncertainScalar | null;
+  required_ballast_mass_kg: UncertainScalar | null;
+  required_ballast_volume_m3: UncertainScalar | null;
+  available_ballast_volume_m3: UncertainScalar | null;
+  ballast_height_m: UncertainScalar | null;
+  ballast_z_cm_m: UncertainScalar | null;
+  ballast_density_kg_m3: UncertainScalar | null;
+  components_nominal: ComponentMassEntry[];
+}
+
+export interface StabilitySummary {
+  balanced_draft_nominal: boolean;
+  z_b_m: number;
+  z_m_m: number;
+  bm_m: number;
+  i_wp_m4: number;
+  z_g_m: UncertainScalar | null;
+  gm_uncorrected_m: UncertainScalar | null;
+  gm_free_surface_correction_m: UncertainScalar | null;
+  gm_effective_m: UncertainScalar | null;
+  provisional_note: string;
+}
+
+export interface ScaleSectionBlock {
+  label: string;
+  category: string;
+  z_bottom_m: number;
+  z_top_m: number;
+  r_inner_m: number;
+  r_outer_m: number;
+}
+
+export interface ScaleSectionGeometry {
+  hull: SparHullGeometry;
+  waterline_z_m: number;
+  z_b_m: number;
+  z_g_m: number | null;
+  z_m_m: number;
+  aperture_radius_m: number;
+  receiver_window_radius_m: number;
+  collar_usable_radius_m: number;
+  spar_usable_radius_m: number;
+  blocks: ScaleSectionBlock[];
+}
+
+export interface SealHydraulicsAdvisory {
+  seal_mode: StageSealMode;
+  verification_status: SealVerificationStatus;
+  pressure_and_routing_verified: boolean;
+  max_single_module_static_head_m: number;
+  max_single_module_static_head_kpa: number;
+  snapshot_max_delta_p_kpa: number | null;
+  snapshot_required_static_head_m: number | null;
+  snapshot_head_shortfall_flag: boolean;
+  note: string;
+}
+
+export interface UncertaintySensitivityEntry {
+  parameter: string;
+  unit: string;
+  input_low: number;
+  input_nominal: number;
+  input_high: number;
+  spare_height_swing_m: number;
+  spare_height_low_m: number;
+  spare_height_high_m: number;
+  gm_eff_swing_m: number | null;
+  verdict: FeasibilityVerdict;
+}
+
+export interface PhysicalFeasibilityResponse {
+  solve_time_ms: number;
+  uncertainty_mode: UncertaintyMode;
+  options_applied: FeasibilityOptions;
+  overall_verdict: FeasibilityVerdict;
+  first_failing_constraint: string | null;
+  first_failing_margin: UncertainScalar | null;
+  first_failing_reason: string;
+  fit_check: CheckVerdict;
+  mass_balance_check: CheckVerdict;
+  stability_check: CheckVerdict;
+  spar_spare_height_m: UncertainScalar | null;
+  spar_pre_ballast_height_m: UncertainScalar | null;
+  hull: SparHullGeometry;
+  hydrostatics: HullHydrostatics;
+  m4_fixture: M4HydrostaticFixture;
+  areas: AreaComparison;
+  mass_budget: MassBudgetSummary;
+  stability: StabilitySummary;
+  section_geometry: ScaleSectionGeometry;
+  seal_advisory: SealHydraulicsAdvisory;
+  m4_rao_reference_only: boolean;
+  m4_rao_reference_reason: string;
+  missing_inputs: string[];
+  corner_count: number;
+  top_uncertainties: UncertaintySensitivityEntry[];
+}
 
 export interface ActiveROMSummary {
   revision: number;
@@ -236,6 +464,7 @@ export interface SimulateRequest {
   engine?: EngineName | null;
   dt_s?: number;
   duration_s?: number;
+  feasibility_options?: FeasibilityOptions;
 }
 
 export interface SimulateResponse {
@@ -258,6 +487,7 @@ export interface SimulateResponse {
   stage_waterfall: StageCascadeWaterfall;
   energy_exergy: EnergyExergyBreakdown;
   optics_wave: OpticsWaveTelemetry;
+  physical_feasibility: PhysicalFeasibilityResponse;
 }
 
 export interface SweepRequest {
@@ -268,6 +498,7 @@ export interface SweepRequest {
   dt_s?: number;
   duration_s?: number;
   num_workers?: number;
+  feasibility_options?: FeasibilityOptions;
 }
 
 export interface SweepResponse {
@@ -292,5 +523,7 @@ export interface SweepResponse {
   yield_liters_day: Array<Array<number | null>>;
   specific_yield_l_m2_day: Array<Array<number | null>>;
   t_1_peak_c: Array<Array<number | null>>;
+  physical_feasibility_verdict: FeasibilityVerdict[][];
+  physical_spare_height_nominal_m: Array<Array<number | null>>;
   active_rom_summary: ActiveROMSummary | null;
 }

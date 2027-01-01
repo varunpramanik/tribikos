@@ -100,13 +100,17 @@ export function ExergyTradespaceTab({
   }, [firstLawValuesMJ]);
 
   const firstLawLayout = useMemo<PlotLayout>(() => {
-    const maxPos = firstLawValuesMJ.reduce((m, v) => Math.max(m, v), 0);
-    const minNeg = firstLawValuesMJ.reduce((m, v) => Math.min(m, v), 0);
+    const maxValMj = Math.max(1, firstLawValuesMJ.reduce((m, v) => Math.max(m, v), 0));
+    const minValMj = firstLawValuesMJ.reduce((m, v) => Math.min(m, v), 0);
+    const xMin = minValMj < 0 ? Math.min(minValMj * 1.25, -0.24 * maxValMj) : 0;
     return {
-      margin: { t: 8, r: 74, b: 32, l: 152 },
+      margin: { t: 8, r: 72, b: 32, l: 152 },
       xaxis: {
         title: { text: "Energy (MJ)", font: { size: 10 } },
-        range: [minNeg < 0 ? minNeg * 1.25 : 0, Math.max(1, maxPos * 1.24)],
+        range: [xMin, maxValMj * 1.2],
+        zeroline: true,
+        zerolinecolor: "rgba(148,163,184,0.35)",
+        zerolinewidth: 1,
         gridcolor: "rgba(148,163,184,0.12)",
       },
       yaxis: { automargin: true },
@@ -180,12 +184,44 @@ export function ExergyTradespaceTab({
       (statusRow) => statusRow.map((code) => (code === -1 ? 1 : null)),
     );
 
+    const physVerdicts = sweep.physical_feasibility_verdict ?? [];
+    const physSpare = sweep.physical_spare_height_nominal_m ?? [];
+    const customPhysicalLabels: string[][] = sweep.stages.map((_, i) =>
+      sweep.concentrations.map((__, j) => {
+        const verdict = physVerdicts[i]?.[j] ?? "UNDETERMINED";
+        const spare = physSpare[i]?.[j];
+        const spareTxt =
+          spare !== null && spare !== undefined && Number.isFinite(spare)
+            ? ` (nom spare = ${spare >= 0 ? "+" : ""}${spare.toFixed(2)} m)`
+            : "";
+        return `${verdict}${spareTxt}`;
+      }),
+    );
+
+    const physFailX: number[] = [];
+    const physFailY: number[] = [];
+    const physUndetX: number[] = [];
+    const physUndetY: number[] = [];
+    sweep.stages.forEach((nVal, i) => {
+      sweep.concentrations.forEach((cVal, j) => {
+        const v = physVerdicts[i]?.[j];
+        if (v === "FAIL") {
+          physFailX.push(cVal);
+          physFailY.push(nVal);
+        } else if (v === "UNDETERMINED") {
+          physUndetX.push(cVal);
+          physUndetY.push(nVal);
+        }
+      });
+    });
+
     return [
       {
         type: "heatmap",
         x: sweep.concentrations,
         y: sweep.stages,
         z: maskedMetric,
+        customdata: customPhysicalLabels,
         zsmooth: false,
         connectgaps: false,
         hoverongaps: false,
@@ -197,7 +233,8 @@ export function ExergyTradespaceTab({
         },
         hovertemplate:
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
-          `${metricLabel}: %{z:.2f}<extra></extra>`,
+          `${metricLabel}: %{z:.2f}<br>` +
+          "Physical M5: %{customdata}<extra></extra>",
       },
       {
         type: "heatmap",
@@ -205,6 +242,7 @@ export function ExergyTradespaceTab({
         x: sweep.concentrations,
         y: sweep.stages,
         z: unavailableOverlay,
+        customdata: customPhysicalLabels,
         zsmooth: false,
         zmin: 0,
         zmax: 1,
@@ -217,7 +255,36 @@ export function ExergyTradespaceTab({
         hovertemplate:
           "C = %{x:.1f}×<br>Stages N = %{y}<br>" +
           "<b>UNAVAILABLE — Failed Solve (Status −1)</b><br>" +
-          "The solver reached a model limit or could not converge.<extra></extra>",
+          "The solver reached a model limit or could not converge.<br>" +
+          "Physical M5: %{customdata}<extra></extra>",
+      },
+      {
+        type: "scatter",
+        mode: "markers",
+        name: "M5 Physical Fail",
+        x: physFailX,
+        y: physFailY,
+        marker: {
+          symbol: "x",
+          size: 9,
+          color: "#fb7185",
+          line: { color: "#020617", width: 1.3 },
+        },
+        hoverinfo: "skip",
+      },
+      {
+        type: "scatter",
+        mode: "markers",
+        name: "M5 Physical Undetermined",
+        x: physUndetX,
+        y: physUndetY,
+        marker: {
+          symbol: "diamond",
+          size: 8.5,
+          color: "rgba(2, 6, 23, 0.85)",
+          line: { color: "#fbbf24", width: 2.0 },
+        },
+        hoverinfo: "skip",
       },
       {
         type: "contour",
@@ -619,6 +686,17 @@ export function ExergyTradespaceTab({
               <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-amber-400" />
               3.0 K Warning
             </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="font-mono-num font-bold text-rose-400 leading-none">✕</span>
+              M5 Physical Fail
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className="inline-block h-2.5 w-2.5 rotate-45 border-[1.5px] border-amber-400 bg-slate-950"
+                aria-hidden="true"
+              />
+              M5 Undetermined
+            </span>
           </div>
         </div>
 
@@ -632,13 +710,26 @@ export function ExergyTradespaceTab({
         )}
 
         {sweep ? (
-          <PlotlyChart
-            data={heatmapData}
-            layout={heatmapLayout}
-            height={285}
-            ariaLabel="2D discrete heatmap of daily freshwater yield across stage count N and concentration ratio C with uninterpolated unavailable cells and gypsum scaling contour curves"
-            onClick={handlePlotClick}
-          />
+          <>
+            <PlotlyChart
+              data={heatmapData}
+              layout={heatmapLayout}
+              height={285}
+              ariaLabel="2D discrete heatmap of daily freshwater yield across stage count N and concentration ratio C with uninterpolated unavailable cells, M5 physical feasibility markers, and gypsum scaling contour curves"
+              onClick={handlePlotClick}
+            />
+            <p className="text-[10.5px] text-slate-400 leading-snug">
+              Heatmap shading shows <strong>thermal performance</strong>; overlaid{" "}
+              <span className="font-mono-num font-bold text-rose-300">✕</span> (FAIL) and{" "}
+              <span
+                className="mx-0.5 inline-block h-2 w-2 rotate-45 border-[1.5px] border-amber-400 bg-slate-950 align-middle"
+                aria-hidden="true"
+              />{" "}
+              (UNDETERMINED) markers track{" "}
+              <strong>M5 physical packaging &amp; hydrostatic feasibility</strong> on the fixed
+              reference hull (unmarked valid cells pass M5).
+            </p>
+          </>
         ) : (
           <div className="flex h-[240px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-700/80 bg-slate-900/40 text-center px-4">
             {sweepLoading ? (

@@ -11,18 +11,21 @@ Tab 1 / Tab 2 / Tab 3 telemetry across ``mojo`` and ``python`` engines.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import math
 import threading
 import time
 from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from numpy.typing import NDArray
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from tribikos import PHYSICAL_CORES_DEFAULT, __author__, __version__
@@ -33,6 +36,7 @@ from tribikos.api.schemas_api import (
     DiurnalTelemetry,
     EnergyExergyBreakdown,
     EngineName,
+    FiniteFloat,
     HealthResponse,
     OpticsWaveTelemetry,
     PresetItem,
@@ -54,6 +58,29 @@ from tribikos.kernels import (
 )
 from tribikos.physics.boiler import solve_diurnal_med_python
 from tribikos.physics.cascade import effective_hull_u_w_m2_k, solve_med_cascade
+from tribikos.physics.feasibility import (
+    AreaComparison,
+    BallastMaterial,
+    CheckVerdict,
+    ComponentMassEntry,
+    FeasibilityVerdict,
+    HullHydrostatics,
+    M4HydrostaticFixture,
+    MassBudgetSummary,
+    PackagingAssumptions,
+    PhysicalFeasibilityReport,
+    ScaleSectionBlock,
+    ScaleSectionGeometry,
+    SealHydraulicsAdvisory,
+    SealVerificationStatus,
+    SparHullGeometry,
+    StabilitySummary,
+    StageSealMode,
+    UncertainScalar,
+    UncertaintySensitivityEntry,
+    compute_uncertainty_sensitivity,
+    evaluate_physical_feasibility,
+)
 from tribikos.physics.optics import (
     DiurnalForcing,
     acceptance_half_angle_rad,
@@ -132,6 +159,637 @@ _CORS_ORIGINS: list[str] = [
 ]
 
 _REFERENCE_HEAT_FLUX_W_M2: float = 10000.0
+
+
+# ---------------------------------------------------------------------------
+# Milestone 5 — Physical Packaging, Mass Budget & Stability API Schemas
+# ---------------------------------------------------------------------------
+UncertaintyMode = Literal["interval_box", "fixed_nominal"]
+UnknownPackagingInput = Literal[
+    "stage_module_height_m",
+    "ballast_density_kg_m3",
+    "dome_areal_mass_kg_m2",
+    "insulation_thickness_m",
+]
+
+
+class FeasibilityOptions(BaseModel):
+    """Packaging, seal, ballast, and uncertainty-mode options for M5 screening."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    uncertainty_mode: UncertaintyMode = "interval_box"
+    stage_seal_mode: StageSealMode = StageSealMode.FLOAT_ORIFICE
+    ballast_material: BallastMaterial = BallastMaterial.CAST_IRON
+    ballast_z_offset_m: FiniteFloat = Field(default=0.0, ge=0.0, le=3.5)
+    retained_product_mass_kg: FiniteFloat = Field(default=0.0, ge=0.0, le=2500.0)
+    free_surface_baffle_count: int = Field(default=1, ge=1, le=8)
+    unknown_inputs: list[UnknownPackagingInput] = Field(default_factory=list)
+
+
+class FeasibilityRequest(BaseModel):
+    """Request body for standalone ``POST /api/feasibility`` screening."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    config: SimulationConfig = Field(default_factory=SimulationConfig)
+    options: FeasibilityOptions = Field(default_factory=FeasibilityOptions)
+    stage_vapor_temps_k: list[FiniteFloat] | None = None
+
+
+class UncertainScalarModel(BaseModel):
+    """JSON-safe envelope ``[low, nominal, high]`` in base SI units."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    low: FiniteFloat
+    nominal: FiniteFloat
+    high: FiniteFloat
+    unit: str
+
+
+class CheckVerdictModel(BaseModel):
+    """Separate structured verdict for fit, mass balance, or initial stability."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    verdict: FeasibilityVerdict
+    margin: UncertainScalarModel | None
+    limiting_component: str
+    reason: str
+
+
+class SparHullGeometryModel(BaseModel):
+    """Canonical stepped-spar hull geometry dimensions in base SI meters."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    collar_radius_m: FiniteFloat
+    collar_draft_m: FiniteFloat
+    spar_radius_m: FiniteFloat
+    spar_bottom_depth_m: FiniteFloat
+    plate_radius_m: FiniteFloat
+    plate_bottom_depth_m: FiniteFloat
+    freeboard_height_m: FiniteFloat
+    collar_diameter_m: FiniteFloat
+    spar_diameter_m: FiniteFloat
+    plate_diameter_m: FiniteFloat
+    spar_length_m: FiniteFloat
+    plate_thickness_m: FiniteFloat
+    collar_total_height_m: FiniteFloat
+
+
+class HullHydrostaticsModel(BaseModel):
+    """Displaced volume, supported mass, and waterplane hydrostatics at ``z = 0``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rho_sw_kg_m3: FiniteFloat
+    v_collar_m3: FiniteFloat
+    v_spar_m3: FiniteFloat
+    v_plate_m3: FiniteFloat
+    v_disp_m3: FiniteFloat
+    m_disp_kg: FiniteFloat
+    z_b_m: FiniteFloat
+    i_wp_m4: FiniteFloat
+    bm_m: FiniteFloat
+    z_m_m: FiniteFloat
+
+
+class M4HydrostaticFixtureModel(BaseModel):
+    """Standalone ideal-cylinder M4 hydrostatic fixture (kept separate from M5 ``z_G``)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    hydrostatics: HullHydrostaticsModel
+    assumed_z_g_m: FiniteFloat
+    gm_uncorrected_m: FiniteFloat
+    note: str
+
+
+class AreaComparisonModel(BaseModel):
+    """Optical aperture, flat receiver window, heat-transfer, and usable hull areas."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    aperture_area_m2: FiniteFloat
+    aperture_diameter_m: FiniteFloat
+    collar_outer_diameter_m: FiniteFloat
+    radial_overhang_m: FiniteFloat
+    overhang_area_m2: FiniteFloat
+    receiver_area_m2: FiniteFloat
+    receiver_window_diameter_m: FiniteFloat
+    receiver_window_thickness_m: FiniteFloat
+    spar_gross_diameter_m: FiniteFloat
+    spar_gross_area_m2: FiniteFloat
+    spar_usable_diameter_m: FiniteFloat
+    spar_usable_area_m2: FiniteFloat
+    collar_usable_diameter_m: FiniteFloat
+    collar_usable_area_m2: FiniteFloat
+    spar_receiver_gross_margin_m: FiniteFloat
+    spar_receiver_usable_margin_m: FiniteFloat
+    spar_receiver_fits: bool
+    collar_receiver_radial_margin_m: FiniteFloat
+    collar_receiver_axial_margin_m: FiniteFloat
+    a_wall_m2: FiniteFloat
+    a_wall_excess_m2: FiniteFloat
+    folded_hx_extra_height_per_stage_m: FiniteFloat
+
+
+class ComponentMassEntryModel(BaseModel):
+    """Single weighed buoy component with vertical span and centroid (base SI)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    category: Literal["dry", "operating_liquid", "ballast"]
+    mass_kg: FiniteFloat
+    z_bottom_m: FiniteFloat
+    z_top_m: FiniteFloat
+    z_cm_m: FiniteFloat
+    origin: str
+
+
+class MassBudgetSummaryModel(BaseModel):
+    """Separated dry, operating-liquid, and solid ballast mass budget at ``z = 0``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    displaced_mass_kg: FiniteFloat
+    dry_mass_kg: UncertainScalarModel | None
+    operating_liquid_mass_kg: UncertainScalarModel | None
+    unballasted_operating_mass_kg: UncertainScalarModel | None
+    required_ballast_mass_kg: UncertainScalarModel | None
+    required_ballast_volume_m3: UncertainScalarModel | None
+    available_ballast_volume_m3: UncertainScalarModel | None
+    ballast_height_m: UncertainScalarModel | None
+    ballast_z_cm_m: UncertainScalarModel | None
+    ballast_density_kg_m3: UncertainScalarModel | None
+    components_nominal: list[ComponentMassEntryModel]
+
+
+class StabilitySummaryModel(BaseModel):
+    """Balanced-draft initial hydrostatic stability metrics (withheld when unbalanced)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    balanced_draft_nominal: bool
+    z_b_m: FiniteFloat
+    z_m_m: FiniteFloat
+    bm_m: FiniteFloat
+    i_wp_m4: FiniteFloat
+    z_g_m: UncertainScalarModel | None
+    gm_uncorrected_m: UncertainScalarModel | None
+    gm_free_surface_correction_m: UncertainScalarModel | None
+    gm_effective_m: UncertainScalarModel | None
+    provisional_note: str
+
+
+class ScaleSectionBlockModel(BaseModel):
+    """Axisymmetric cross-section block in true base-SI coordinates (meters)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    label: str
+    category: str
+    z_bottom_m: FiniteFloat
+    z_top_m: FiniteFloat
+    r_inner_m: FiniteFloat
+    r_outer_m: FiniteFloat
+
+
+class ScaleSectionGeometryModel(BaseModel):
+    """To-scale cross-section geometry payload for workbench rendering (base SI)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    hull: SparHullGeometryModel
+    waterline_z_m: FiniteFloat
+    z_b_m: FiniteFloat
+    z_g_m: FiniteFloat | None
+    z_m_m: FiniteFloat
+    aperture_radius_m: FiniteFloat
+    receiver_window_radius_m: FiniteFloat
+    collar_usable_radius_m: FiniteFloat
+    spar_usable_radius_m: FiniteFloat
+    blocks: list[ScaleSectionBlockModel]
+
+
+class SealHydraulicsAdvisoryModel(BaseModel):
+    """Inter-stage seal hydraulic head & U-leg routing advisory."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    seal_mode: StageSealMode
+    verification_status: SealVerificationStatus
+    pressure_and_routing_verified: bool
+    max_single_module_static_head_m: FiniteFloat
+    max_single_module_static_head_kpa: FiniteFloat
+    snapshot_max_delta_p_kpa: FiniteFloat | None
+    snapshot_required_static_head_m: FiniteFloat | None
+    snapshot_head_shortfall_flag: bool
+    note: str
+
+
+class UncertaintySensitivityModel(BaseModel):
+    """One-at-a-time sensitivity of spare height and GM_eff to an uncertain assumption."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    parameter: str
+    unit: str
+    input_low: FiniteFloat
+    input_nominal: FiniteFloat
+    input_high: FiniteFloat
+    spare_height_swing_m: FiniteFloat
+    spare_height_low_m: FiniteFloat
+    spare_height_high_m: FiniteFloat
+    gm_eff_swing_m: FiniteFloat | None
+    verdict: FeasibilityVerdict
+
+
+class PhysicalFeasibilityResponse(BaseModel):
+    """Complete JSON-safe Milestone 5 physical packaging & stability response (base SI)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    solve_time_ms: FiniteFloat
+    uncertainty_mode: UncertaintyMode
+    options_applied: FeasibilityOptions
+    overall_verdict: FeasibilityVerdict
+    first_failing_constraint: str | None
+    first_failing_margin: UncertainScalarModel | None
+    first_failing_reason: str
+    fit_check: CheckVerdictModel
+    mass_balance_check: CheckVerdictModel
+    stability_check: CheckVerdictModel
+    spar_spare_height_m: UncertainScalarModel | None
+    spar_pre_ballast_height_m: UncertainScalarModel | None
+    hull: SparHullGeometryModel
+    hydrostatics: HullHydrostaticsModel
+    m4_fixture: M4HydrostaticFixtureModel
+    areas: AreaComparisonModel
+    mass_budget: MassBudgetSummaryModel
+    stability: StabilitySummaryModel
+    section_geometry: ScaleSectionGeometryModel
+    seal_advisory: SealHydraulicsAdvisoryModel
+    m4_rao_reference_only: bool
+    m4_rao_reference_reason: str
+    missing_inputs: list[str]
+    corner_count: int
+    top_uncertainties: list[UncertaintySensitivityModel]
+
+
+class SimulateRequestWithFeasibility(SimulateRequest):
+    """Extended ``POST /api/simulate`` request adding optional M5 feasibility options."""
+
+    feasibility_options: FeasibilityOptions = Field(default_factory=FeasibilityOptions)
+
+
+class SimulateResponseWithFeasibility(SimulateResponse):
+    """Extended ``POST /api/simulate`` response attaching M5 physical feasibility."""
+
+    physical_feasibility: PhysicalFeasibilityResponse
+
+
+class SweepRequestWithFeasibility(SweepRequest):
+    """Extended ``POST /api/sweep`` request adding optional M5 feasibility options."""
+
+    feasibility_options: FeasibilityOptions = Field(default_factory=FeasibilityOptions)
+
+
+class SweepResponseWithFeasibility(SweepResponse):
+    """Extended ``POST /api/sweep`` response attaching per-cell M5 physical feasibility."""
+
+    physical_feasibility_verdict: list[list[FeasibilityVerdict]]
+    physical_spare_height_nominal_m: list[list[FiniteFloat | None]]
+
+
+def _build_packaging_assumptions(options: FeasibilityOptions) -> PackagingAssumptions:
+    """Construct ``PackagingAssumptions`` from API ``FeasibilityOptions``."""
+    if options.uncertainty_mode == "fixed_nominal":
+        assumptions = PackagingAssumptions.deterministic_nominal(
+            stage_seal_mode=options.stage_seal_mode,
+            ballast_material=options.ballast_material,
+            ballast_z_offset_m=options.ballast_z_offset_m,
+            retained_product_mass_kg=options.retained_product_mass_kg,
+            free_surface_baffle_count=options.free_surface_baffle_count,
+        )
+    else:
+        assumptions = PackagingAssumptions(
+            stage_seal_mode=options.stage_seal_mode,
+            ballast_material=options.ballast_material,
+            ballast_z_offset_m=options.ballast_z_offset_m,
+            retained_product_mass_kg=options.retained_product_mass_kg,
+            free_surface_baffle_count=options.free_surface_baffle_count,
+        )
+    if options.unknown_inputs:
+        overrides: dict[str, Any] = {field_name: None for field_name in options.unknown_inputs}
+        assumptions = dataclasses.replace(assumptions, **overrides)
+    return assumptions
+
+
+def _to_uncertain_scalar_model(val: UncertainScalar | None) -> UncertainScalarModel | None:
+    if val is None:
+        return None
+    return UncertainScalarModel(
+        low=val.low,
+        nominal=val.nominal,
+        high=val.high,
+        unit=val.unit,
+    )
+
+
+def _to_uncertain_scalar_required(val: UncertainScalar) -> UncertainScalarModel:
+    return UncertainScalarModel(
+        low=val.low,
+        nominal=val.nominal,
+        high=val.high,
+        unit=val.unit,
+    )
+
+
+def _to_check_verdict_model(chk: CheckVerdict) -> CheckVerdictModel:
+    return CheckVerdictModel(
+        name=chk.name,
+        verdict=chk.verdict,
+        margin=_to_uncertain_scalar_model(chk.margin),
+        limiting_component=chk.limiting_component,
+        reason=chk.reason,
+    )
+
+
+def _to_hull_model(hull: SparHullGeometry) -> SparHullGeometryModel:
+    return SparHullGeometryModel(
+        collar_radius_m=hull.collar_radius_m,
+        collar_draft_m=hull.collar_draft_m,
+        spar_radius_m=hull.spar_radius_m,
+        spar_bottom_depth_m=hull.spar_bottom_depth_m,
+        plate_radius_m=hull.plate_radius_m,
+        plate_bottom_depth_m=hull.plate_bottom_depth_m,
+        freeboard_height_m=hull.freeboard_height_m,
+        collar_diameter_m=hull.collar_diameter_m,
+        spar_diameter_m=hull.spar_diameter_m,
+        plate_diameter_m=hull.plate_diameter_m,
+        spar_length_m=hull.spar_length_m,
+        plate_thickness_m=hull.plate_thickness_m,
+        collar_total_height_m=hull.collar_total_height_m,
+    )
+
+
+def _to_hydrostatics_model(hydro: HullHydrostatics) -> HullHydrostaticsModel:
+    return HullHydrostaticsModel(
+        rho_sw_kg_m3=hydro.rho_sw_kg_m3,
+        v_collar_m3=hydro.v_collar_m3,
+        v_spar_m3=hydro.v_spar_m3,
+        v_plate_m3=hydro.v_plate_m3,
+        v_disp_m3=hydro.v_disp_m3,
+        m_disp_kg=hydro.m_disp_kg,
+        z_b_m=hydro.z_b_m,
+        i_wp_m4=hydro.i_wp_m4,
+        bm_m=hydro.bm_m,
+        z_m_m=hydro.z_m_m,
+    )
+
+
+def _to_m4_fixture_model(fix: M4HydrostaticFixture) -> M4HydrostaticFixtureModel:
+    return M4HydrostaticFixtureModel(
+        hydrostatics=_to_hydrostatics_model(fix.hydrostatics),
+        assumed_z_g_m=fix.assumed_z_g_m,
+        gm_uncorrected_m=fix.gm_uncorrected_m,
+        note=fix.note,
+    )
+
+
+def _to_area_model(areas: AreaComparison) -> AreaComparisonModel:
+    return AreaComparisonModel(
+        aperture_area_m2=areas.aperture_area_m2,
+        aperture_diameter_m=areas.aperture_diameter_m,
+        collar_outer_diameter_m=areas.collar_outer_diameter_m,
+        radial_overhang_m=areas.radial_overhang_m,
+        overhang_area_m2=areas.overhang_area_m2,
+        receiver_area_m2=areas.receiver_area_m2,
+        receiver_window_diameter_m=areas.receiver_window_diameter_m,
+        receiver_window_thickness_m=areas.receiver_window_thickness_m,
+        spar_gross_diameter_m=areas.spar_gross_diameter_m,
+        spar_gross_area_m2=areas.spar_gross_area_m2,
+        spar_usable_diameter_m=areas.spar_usable_diameter_m,
+        spar_usable_area_m2=areas.spar_usable_area_m2,
+        collar_usable_diameter_m=areas.collar_usable_diameter_m,
+        collar_usable_area_m2=areas.collar_usable_area_m2,
+        spar_receiver_gross_margin_m=areas.spar_receiver_gross_margin_m,
+        spar_receiver_usable_margin_m=areas.spar_receiver_usable_margin_m,
+        spar_receiver_fits=areas.spar_receiver_fits,
+        collar_receiver_radial_margin_m=areas.collar_receiver_radial_margin_m,
+        collar_receiver_axial_margin_m=areas.collar_receiver_axial_margin_m,
+        a_wall_m2=areas.a_wall_m2,
+        a_wall_excess_m2=areas.a_wall_excess_m2,
+        folded_hx_extra_height_per_stage_m=areas.folded_hx_extra_height_per_stage_m,
+    )
+
+
+def _to_component_model(entry: ComponentMassEntry) -> ComponentMassEntryModel:
+    return ComponentMassEntryModel(
+        name=entry.name,
+        category=entry.category,
+        mass_kg=entry.mass_kg,
+        z_bottom_m=entry.z_bottom_m,
+        z_top_m=entry.z_top_m,
+        z_cm_m=entry.z_cm_m,
+        origin=entry.origin,
+    )
+
+
+def _to_mass_budget_model(
+    mb: MassBudgetSummary,
+    *,
+    withhold_missing: bool = False,
+) -> MassBudgetSummaryModel:
+    if withhold_missing:
+        return MassBudgetSummaryModel(
+            displaced_mass_kg=mb.displaced_mass_kg,
+            dry_mass_kg=None,
+            operating_liquid_mass_kg=None,
+            unballasted_operating_mass_kg=None,
+            required_ballast_mass_kg=None,
+            required_ballast_volume_m3=None,
+            available_ballast_volume_m3=None,
+            ballast_height_m=None,
+            ballast_z_cm_m=None,
+            ballast_density_kg_m3=None,
+            components_nominal=[],
+        )
+    return MassBudgetSummaryModel(
+        displaced_mass_kg=mb.displaced_mass_kg,
+        dry_mass_kg=_to_uncertain_scalar_required(mb.dry_mass_kg),
+        operating_liquid_mass_kg=_to_uncertain_scalar_required(mb.operating_liquid_mass_kg),
+        unballasted_operating_mass_kg=_to_uncertain_scalar_required(
+            mb.unballasted_operating_mass_kg
+        ),
+        required_ballast_mass_kg=_to_uncertain_scalar_required(mb.required_ballast_mass_kg),
+        required_ballast_volume_m3=_to_uncertain_scalar_required(
+            mb.required_ballast_volume_m3
+        ),
+        available_ballast_volume_m3=_to_uncertain_scalar_required(
+            mb.available_ballast_volume_m3
+        ),
+        ballast_height_m=_to_uncertain_scalar_required(mb.ballast_height_m),
+        ballast_z_cm_m=_to_uncertain_scalar_model(mb.ballast_z_cm_m),
+        ballast_density_kg_m3=_to_uncertain_scalar_required(mb.ballast_density_kg_m3),
+        components_nominal=[_to_component_model(c) for c in mb.components_nominal],
+    )
+
+
+def _to_stability_model(st: StabilitySummary) -> StabilitySummaryModel:
+    return StabilitySummaryModel(
+        balanced_draft_nominal=st.balanced_draft_nominal,
+        z_b_m=st.z_b_m,
+        z_m_m=st.z_m_m,
+        bm_m=st.bm_m,
+        i_wp_m4=st.i_wp_m4,
+        z_g_m=_to_uncertain_scalar_model(st.z_g_m),
+        gm_uncorrected_m=_to_uncertain_scalar_model(st.gm_uncorrected_m),
+        gm_free_surface_correction_m=_to_uncertain_scalar_model(
+            st.gm_free_surface_correction_m
+        ),
+        gm_effective_m=_to_uncertain_scalar_model(st.gm_effective_m),
+        provisional_note=st.provisional_note,
+    )
+
+
+def _to_section_block_model(blk: ScaleSectionBlock) -> ScaleSectionBlockModel:
+    return ScaleSectionBlockModel(
+        label=blk.label,
+        category=blk.category,
+        z_bottom_m=blk.z_bottom_m,
+        z_top_m=blk.z_top_m,
+        r_inner_m=blk.r_inner_m,
+        r_outer_m=blk.r_outer_m,
+    )
+
+
+def _to_section_geometry_model(geom: ScaleSectionGeometry) -> ScaleSectionGeometryModel:
+    return ScaleSectionGeometryModel(
+        hull=_to_hull_model(geom.hull),
+        waterline_z_m=geom.waterline_z_m,
+        z_b_m=geom.z_b_m,
+        z_g_m=geom.z_g_m,
+        z_m_m=geom.z_m_m,
+        aperture_radius_m=geom.aperture_radius_m,
+        receiver_window_radius_m=geom.receiver_window_radius_m,
+        collar_usable_radius_m=geom.collar_usable_radius_m,
+        spar_usable_radius_m=geom.spar_usable_radius_m,
+        blocks=[_to_section_block_model(b) for b in geom.blocks],
+    )
+
+
+def _to_seal_advisory_model(
+    advisory: SealHydraulicsAdvisory,
+) -> SealHydraulicsAdvisoryModel:
+    return SealHydraulicsAdvisoryModel(
+        seal_mode=advisory.seal_mode,
+        verification_status=advisory.verification_status,
+        pressure_and_routing_verified=advisory.pressure_and_routing_verified,
+        max_single_module_static_head_m=advisory.max_single_module_static_head_m,
+        max_single_module_static_head_kpa=advisory.max_single_module_static_head_kpa,
+        snapshot_max_delta_p_kpa=advisory.snapshot_max_delta_p_kpa,
+        snapshot_required_static_head_m=advisory.snapshot_required_static_head_m,
+        snapshot_head_shortfall_flag=advisory.snapshot_head_shortfall_flag,
+        note=advisory.note,
+    )
+
+
+def _to_sensitivity_model(
+    entry: UncertaintySensitivityEntry,
+) -> UncertaintySensitivityModel:
+    return UncertaintySensitivityModel(
+        parameter=entry.parameter,
+        unit=entry.unit,
+        input_low=entry.input_low,
+        input_nominal=entry.input_nominal,
+        input_high=entry.input_high,
+        spare_height_swing_m=entry.spare_height_swing_m,
+        spare_height_low_m=entry.spare_height_low_m,
+        spare_height_high_m=entry.spare_height_high_m,
+        gm_eff_swing_m=entry.gm_eff_swing_m,
+        verdict=entry.verdict,
+    )
+
+
+def _serialize_feasibility_report(
+    report: PhysicalFeasibilityReport,
+    *,
+    solve_time_ms: float,
+    options: FeasibilityOptions,
+    top_uncertainties: list[UncertaintySensitivityModel],
+) -> PhysicalFeasibilityResponse:
+    has_missing = bool(report.missing_inputs)
+    return PhysicalFeasibilityResponse(
+        solve_time_ms=solve_time_ms,
+        uncertainty_mode=options.uncertainty_mode,
+        options_applied=options,
+        overall_verdict=report.overall_verdict,
+        first_failing_constraint=report.first_failing_constraint,
+        first_failing_margin=_to_uncertain_scalar_model(report.first_failing_margin),
+        first_failing_reason=report.first_failing_reason,
+        fit_check=_to_check_verdict_model(report.fit_check),
+        mass_balance_check=_to_check_verdict_model(report.mass_balance_check),
+        stability_check=_to_check_verdict_model(report.stability_check),
+        spar_spare_height_m=(
+            None
+            if has_missing
+            else _to_uncertain_scalar_required(report.spar_spare_height_m)
+        ),
+        spar_pre_ballast_height_m=(
+            None
+            if has_missing
+            else _to_uncertain_scalar_required(report.spar_pre_ballast_height_m)
+        ),
+        hull=_to_hull_model(report.hull),
+        hydrostatics=_to_hydrostatics_model(report.hydrostatics),
+        m4_fixture=_to_m4_fixture_model(report.m4_fixture),
+        areas=_to_area_model(report.areas),
+        mass_budget=_to_mass_budget_model(
+            report.mass_budget, withhold_missing=has_missing
+        ),
+        stability=_to_stability_model(report.stability),
+        section_geometry=_to_section_geometry_model(report.section_geometry),
+        seal_advisory=_to_seal_advisory_model(report.seal_advisory),
+        m4_rao_reference_only=report.m4_rao_reference_only,
+        m4_rao_reference_reason=report.m4_rao_reference_reason,
+        missing_inputs=list(report.missing_inputs),
+        corner_count=report.corner_count,
+        top_uncertainties=top_uncertainties,
+    )
+
+
+def _evaluate_feasibility_response(
+    config: SimulationConfig,
+    options: FeasibilityOptions,
+    *,
+    stage_vapor_temps_k: list[float] | None = None,
+) -> PhysicalFeasibilityResponse:
+    """Evaluate Milestone 5 physical feasibility and top-5 sensitivity ranking."""
+    t0 = time.perf_counter()
+    assumptions = _build_packaging_assumptions(options)
+    report = evaluate_physical_feasibility(
+        config,
+        assumptions=assumptions,
+        stage_vapor_temps_k=stage_vapor_temps_k,
+    )
+    if options.uncertainty_mode == "interval_box" and not report.missing_inputs:
+        sens = compute_uncertainty_sensitivity(config, assumptions=assumptions)[:5]
+        top_unc = [_to_sensitivity_model(entry) for entry in sens]
+    else:
+        top_unc = []
+    solve_time_ms = (time.perf_counter() - t0) * 1000.0
+    return _serialize_feasibility_report(
+        report,
+        solve_time_ms=solve_time_ms,
+        options=options,
+        top_uncertainties=top_unc,
+    )
 
 
 class _ROMStore:
@@ -967,11 +1625,11 @@ def _build_simulate_response(
 
 
 def _run_simulate_sync(
-    req: SimulateRequest,
+    req: SimulateRequestWithFeasibility,
     engine: EngineName,
     effective_rom: HydrodynamicROM | None,
     rom_revision: int,
-) -> SimulateResponse:
+) -> SimulateResponseWithFeasibility:
     """Synchronous compute body executed in the Starlette threadpool under single-flight cap."""
     u_hull_eff, theta_max_rad = _resolve_wave_scalars(req.config, effective_rom)
     forcing = _build_forcing(req.config, req.dt_s, req.duration_s, req.forcing)
@@ -1004,7 +1662,7 @@ def _run_simulate_sync(
             mojo_xi_loss = None
         solve_time_ms = (time.perf_counter() - t0) * 1000.0
 
-    return _build_simulate_response(
+    base_resp = _build_simulate_response(
         engine=engine,
         solve_time_ms=solve_time_ms,
         config=req.config,
@@ -1016,14 +1674,35 @@ def _run_simulate_sync(
         rom_revision=rom_revision,
         mojo_exergy_loss_1=mojo_xi_loss,
     )
+    waterfall = base_resp.stage_waterfall
+    snapshot_vapor_temps: list[float] | None = (
+        [st.t_v_k_peak for st in waterfall.stages]
+        if (
+            base_resp.run_completed
+            and not waterfall.is_partial
+            and base_resp.kpis.solver_status_code == int(SolverStatusCode.OK)
+            and len(waterfall.stages) == req.config.n_stages
+            and req.config.n_stages >= 2
+        )
+        else None
+    )
+    physical_feasibility = _evaluate_feasibility_response(
+        req.config,
+        req.feasibility_options,
+        stage_vapor_temps_k=snapshot_vapor_temps,
+    )
+    return SimulateResponseWithFeasibility(
+        **base_resp.model_dump(),
+        physical_feasibility=physical_feasibility,
+    )
 
 
 def _run_sweep_sync(
-    req: SweepRequest,
+    req: SweepRequestWithFeasibility,
     engine: EngineName,
     effective_rom: HydrodynamicROM | None,
     rom_revision: int,
-) -> SweepResponse:
+) -> SweepResponseWithFeasibility:
     """Synchronous 2D tradespace sweep guarded by the process-wide ``_SWEEP_SEMAPHORE``."""
     _resolve_wave_scalars(req.config, effective_rom)
     forcing = _build_forcing(req.config, req.dt_s, req.duration_s, req.forcing)
@@ -1081,6 +1760,10 @@ def _run_sweep_sync(
     yield_l_day_out: list[list[float | None]] = []
     spec_l_m2_day_out: list[list[float | None]] = []
     t_c_out: list[list[float | None]] = []
+    phys_verdict_out: list[list[FeasibilityVerdict]] = []
+    phys_spare_out: list[list[float | None]] = []
+
+    assumptions = _build_packaging_assumptions(req.feasibility_options)
 
     for i in range(n_rows):
         row_m: list[float | None] = []
@@ -1093,6 +1776,9 @@ def _run_sweep_sync(
         row_yld: list[float | None] = []
         row_syld: list[float | None] = []
         row_tc: list[float | None] = []
+        row_pv: list[FeasibilityVerdict] = []
+        row_ps: list[float | None] = []
+        st_n = req.stages[i]
 
         for j in range(n_cols):
             st_ij = int(round(float(status_plane[i, j])))
@@ -1123,6 +1809,20 @@ def _run_sweep_sync(
                 row_syld.append(sy_l * day_scale)
                 row_tc.append(tk_val - T_REF_K)
 
+            cell_cfg = req.config.model_copy(
+                update={
+                    "n_stages": st_n,
+                    "concentration_ratio": float(req.concentrations[j]),
+                }
+            )
+            cell_rep = evaluate_physical_feasibility(cell_cfg, assumptions=assumptions)
+            row_pv.append(cell_rep.overall_verdict)
+            row_ps.append(
+                None
+                if cell_rep.missing_inputs
+                else float(cell_rep.spar_spare_height_m.nominal)
+            )
+
         m_dist_out.append(row_m)
         gor_out.append(row_gor)
         t_k_out.append(row_tk)
@@ -1133,8 +1833,10 @@ def _run_sweep_sync(
         yield_l_day_out.append(row_yld)
         spec_l_m2_day_out.append(row_syld)
         t_c_out.append(row_tc)
+        phys_verdict_out.append(row_pv)
+        phys_spare_out.append(row_ps)
 
-    return SweepResponse(
+    return SweepResponseWithFeasibility(
         engine=engine,
         solve_time_ms=solve_time_ms,
         num_workers_used=workers_used,
@@ -1156,6 +1858,8 @@ def _run_sweep_sync(
         specific_yield_l_m2_day=spec_l_m2_day_out,
         t_1_peak_c=t_c_out,
         active_rom_summary=_summarize_rom(effective_rom, revision=rom_revision),
+        physical_feasibility_verdict=phys_verdict_out,
+        physical_spare_height_nominal_m=phys_spare_out,
     )
 
 
@@ -1239,11 +1943,25 @@ def create_app(*, web_dist_dir: Path | None = None) -> FastAPI:
         rom_store.clear()
         return ROMStatusResponse(active=False, summary=None, rom=None)
 
-    @application.post("/api/simulate", response_model=SimulateResponse)
+    @application.post("/api/feasibility", response_model=PhysicalFeasibilityResponse)
+    async def post_feasibility(req: FeasibilityRequest) -> PhysicalFeasibilityResponse:
+        # Runs directly in threadpool without locking _SIMULATE_SEMAPHORE or _SWEEP_SEMAPHORE
+        # so packaging/ballast edits never block or mutate an active 24-hr thermal solve.
+        try:
+            return await run_in_threadpool(
+                _evaluate_feasibility_response,
+                req.config,
+                req.options,
+                stage_vapor_temps_k=req.stage_vapor_temps_k,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @application.post("/api/simulate", response_model=SimulateResponseWithFeasibility)
     async def post_simulate(
         raw_request: Request,
-        req: SimulateRequest,
-    ) -> SimulateResponse:
+        req: SimulateRequestWithFeasibility,
+    ) -> SimulateResponseWithFeasibility:
         engine = _resolve_engine(req.engine)
         if req.rom is not None:
             effective_rom: HydrodynamicROM | None = req.rom
@@ -1264,8 +1982,8 @@ def create_app(*, web_dist_dir: Path | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @application.post("/api/sweep", response_model=SweepResponse)
-    async def post_sweep(req: SweepRequest) -> SweepResponse:
+    @application.post("/api/sweep", response_model=SweepResponseWithFeasibility)
+    async def post_sweep(req: SweepRequestWithFeasibility) -> SweepResponseWithFeasibility:
         engine = _resolve_engine(req.engine)
         if req.rom is not None:
             effective_rom: HydrodynamicROM | None = req.rom
@@ -1295,6 +2013,28 @@ app: FastAPI = create_app()
 __all__ = [
     "_SIMULATE_SEMAPHORE",
     "_SWEEP_SEMAPHORE",
+    "UncertaintyMode",
+    "UnknownPackagingInput",
+    "FeasibilityOptions",
+    "FeasibilityRequest",
+    "UncertainScalarModel",
+    "CheckVerdictModel",
+    "SparHullGeometryModel",
+    "HullHydrostaticsModel",
+    "M4HydrostaticFixtureModel",
+    "AreaComparisonModel",
+    "ComponentMassEntryModel",
+    "MassBudgetSummaryModel",
+    "StabilitySummaryModel",
+    "ScaleSectionBlockModel",
+    "ScaleSectionGeometryModel",
+    "SealHydraulicsAdvisoryModel",
+    "UncertaintySensitivityModel",
+    "PhysicalFeasibilityResponse",
+    "SimulateRequestWithFeasibility",
+    "SimulateResponseWithFeasibility",
+    "SweepRequestWithFeasibility",
+    "SweepResponseWithFeasibility",
     "create_app",
     "app",
 ]
