@@ -156,17 +156,24 @@ def test_suite2_spar_vs_collar_receiver_placement_and_aperture_overhang() -> Non
     assert any("outrigger" in c.name.lower() for c in rep.mass_budget.components_nominal)
 
     # Flat receiver at 5x: A_abs = 0.400 m^2, D_win = 0.713650 m > D_spar = 0.680 m (0.363168 m^2)
+    # Margins are true one-sided radial gaps: (D_bore - D_win) / 2
     assert areas.receiver_area_m2 == pytest.approx(0.400, abs=1e-12)
     assert areas.receiver_window_diameter_m == pytest.approx(0.713650, abs=1e-6)
     assert areas.spar_gross_area_m2 == pytest.approx(0.363168, abs=1e-6)
-    assert areas.spar_receiver_gross_margin_m == pytest.approx(0.680 - 0.713650, abs=1e-5)
+    assert areas.spar_receiver_gross_margin_m == pytest.approx(0.5 * (0.680 - 0.713650), abs=1e-5)
+    assert areas.spar_receiver_usable_margin_m == pytest.approx(
+        0.5 * (areas.spar_usable_diameter_m - areas.receiver_window_diameter_m), abs=1e-12
+    )
     assert areas.spar_receiver_gross_margin_m < 0.0
     assert areas.spar_receiver_usable_margin_m < 0.0
     assert areas.spar_receiver_fits is False
     assert any(b.category == "rejected_ghost" for b in rep.section_geometry.blocks)
 
     # Collar placement evaluated on its own dimensions passes both radially and axially
-    assert areas.collar_receiver_radial_margin_m > 0.50
+    assert areas.collar_receiver_radial_margin_m == pytest.approx(
+        0.5 * (areas.collar_usable_diameter_m - areas.receiver_window_diameter_m), abs=1e-12
+    )
+    assert areas.collar_receiver_radial_margin_m > 0.25
     assert areas.collar_receiver_axial_margin_m > 0.30
     assert rep.fit_check.verdict is FeasibilityVerdict.PASS
 
@@ -315,7 +322,7 @@ def test_suite3_aperture_2m2_vs_25m2_fixed_hull() -> None:
     assert r_2.overall_verdict is FeasibilityVerdict.PASS
     assert r_25.overall_verdict is FeasibilityVerdict.FAIL
     assert r_25.fit_check.verdict is FeasibilityVerdict.FAIL
-    assert r_25.areas.collar_receiver_radial_margin_m < -1.0
+    assert r_25.areas.collar_receiver_radial_margin_m < -0.50
     assert r_25.mass_balance_check.verdict is FeasibilityVerdict.FAIL
     assert r_25.mass_budget.required_ballast_mass_kg.nominal < -1000.0
     assert r_25.stability_check.verdict is FeasibilityVerdict.NOT_APPLICABLE
@@ -715,4 +722,221 @@ def test_suite6_minor1_and_minor2_insulation_centroid_and_window_flange_closure(
         REFERENCE_SPAR_HULL.freeboard_height_m - WINDOW_UPPER_BEZEL_M, abs=1e-12
     )
     assert win_blk.z_bottom_m - WINDOW_LOWER_SEAL_M == pytest.approx(s1_hw.z_top_m, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Suite 7: Astra M5-R1 Regressions (Certified Interval Bounds, M4 I55, Seal, Depth)
+# ---------------------------------------------------------------------------
+def test_suite7_astra_interior_feasible_counterexample_stays_undetermined() -> None:
+    """Opposing constraints failing opposite box corners must return UNDETERMINED, never FAIL."""
+    from dataclasses import replace
+
+    sd = get_preset("san_diego_clear_summer")
+    cfg = sd.model_copy(
+        update={"n_stages": 10, "aperture_area_m2": 2.68, "concentration_ratio": 2.0}
+    )
+    box = PackagingAssumptions(ballast_z_offset_m=0.40)
+
+    # 1. Full 14-D box: every vertex fails one of the two opposing constraints, yet interior fits
+    r_full = evaluate_physical_feasibility(cfg, assumptions=box)
+    assert r_full.corner_count == 16384
+    assert r_full.fit_check.verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_full.stability_check.verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_full.stability.gm_effective_m is None
+    assert r_full.overall_verdict is FeasibilityVerdict.UNDETERMINED
+
+    # 2. 1-D collar_shell_thickness_m slice: 5 mm fails spar spare, 8 mm fails collar bore,
+    #    interior 6.5 mm PASSES all checks!
+    pt = UncertainRange.point
+    r_stage = box.resolved_stage_module_height()
+    r_bal = box.resolved_ballast_density()
+    assert (
+        box.spar_shell_thickness_m is not None
+        and box.stiffener_mass_factor is not None
+        and box.downstream_stage_holdup_kg is not None
+        and box.dome_areal_mass_kg_m2 is not None
+        and box.outrigger_areal_mass_kg_m2 is not None
+        and box.aux_equipment_mass_kg is not None
+        and box.insulation_thickness_m is not None
+        and box.radial_service_clearance_m is not None
+        and box.stage1_headspace_m is not None
+        and box.aux_bay_height_m is not None
+        and box.condenser_base_height_m is not None
+        and r_stage is not None
+        and r_bal is not None
+    )
+    edge = replace(
+        box,
+        spar_shell_thickness_m=pt(box.spar_shell_thickness_m.high),
+        stiffener_mass_factor=pt(box.stiffener_mass_factor.high),
+        downstream_stage_holdup_kg=pt(box.downstream_stage_holdup_kg.high),
+        dome_areal_mass_kg_m2=pt(box.dome_areal_mass_kg_m2.high),
+        outrigger_areal_mass_kg_m2=pt(box.outrigger_areal_mass_kg_m2.high),
+        aux_equipment_mass_kg=pt(box.aux_equipment_mass_kg.high),
+        insulation_thickness_m=pt(box.insulation_thickness_m.low),
+        radial_service_clearance_m=pt(box.radial_service_clearance_m.low),
+        stage1_headspace_m=pt(box.stage1_headspace_m.low),
+        aux_bay_height_m=pt(box.aux_bay_height_m.low),
+        condenser_base_height_m=pt(box.condenser_base_height_m.low),
+        stage_module_height_m=pt(r_stage.low),
+        ballast_density_kg_m3=pt(r_bal.high),
+    )
+
+    r_line = evaluate_physical_feasibility(cfg, assumptions=edge)
+    assert r_line.fit_check.verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_line.stability_check.verdict is FeasibilityVerdict.UNDETERMINED
+    assert r_line.stability.gm_effective_m is None
+    assert r_line.overall_verdict is FeasibilityVerdict.UNDETERMINED
+
+    # Interior concrete witness at t_shell_c = 6.5 mm PASSES!
+    r_mid = evaluate_physical_feasibility(
+        cfg, assumptions=replace(edge, collar_shell_thickness_m=pt(0.0065))
+    )
+    assert r_mid.overall_verdict is FeasibilityVerdict.PASS
+    assert r_mid.areas.collar_receiver_radial_margin_m > 0.0004
+    assert r_mid.spar_spare_height_m.nominal > 0.0025
+    assert r_mid.stability.gm_effective_m is not None
+    assert r_mid.stability.gm_effective_m.nominal > 0.25
+
+
+def test_suite7_certified_interval_enclosure_soundness_invariant() -> None:
+    """Certified interval bounds must always enclose every sampled vertex and nominal point."""
+    import numpy as np
+
+    from tribikos.physics.feasibility import (
+        _evaluate_corners_vectorized,
+        _evaluate_interval_bounds,
+    )
+
+    sd = get_preset("san_diego_clear_summer")
+    opts = PackagingAssumptions()
+    r_stage = opts.resolved_stage_module_height()
+    r_bal = opts.resolved_ballast_density()
+    assert (
+        opts.collar_shell_thickness_m is not None
+        and opts.spar_shell_thickness_m is not None
+        and opts.stiffener_mass_factor is not None
+        and opts.insulation_thickness_m is not None
+        and opts.radial_service_clearance_m is not None
+        and r_stage is not None
+        and opts.stage1_headspace_m is not None
+        and opts.downstream_stage_holdup_kg is not None
+        and opts.dome_areal_mass_kg_m2 is not None
+        and opts.outrigger_areal_mass_kg_m2 is not None
+        and opts.aux_equipment_mass_kg is not None
+        and opts.aux_bay_height_m is not None
+        and opts.condenser_base_height_m is not None
+        and r_bal is not None
+    )
+    ranges_14 = (
+        opts.collar_shell_thickness_m,
+        opts.spar_shell_thickness_m,
+        opts.stiffener_mass_factor,
+        opts.insulation_thickness_m,
+        opts.radial_service_clearance_m,
+        r_stage,
+        opts.stage1_headspace_m,
+        opts.downstream_stage_holdup_kg,
+        opts.dome_areal_mass_kg_m2,
+        opts.outrigger_areal_mass_kg_m2,
+        opts.aux_equipment_mass_kg,
+        opts.aux_bay_height_m,
+        opts.condenser_base_height_m,
+        r_bal,
+    )
+
+    for n_stages in (1, 6, 12):
+        cfg = sd.model_copy(update={"n_stages": n_stages})
+        hydro = compute_hull_hydrostatics(REFERENCE_SPAR_HULL, cfg.t_sea_k, cfg.s_sea_kg_kg)
+        vec = _evaluate_corners_vectorized(cfg, REFERENCE_SPAR_HULL, hydro, opts, ranges_14)
+        cert = _evaluate_interval_bounds(cfg, REFERENCE_SPAR_HULL, hydro, opts, ranges_14)
+
+        assert cert.c_spar_spare_m.lo <= float(np.min(vec.spar_spare_height_m)) + 1e-11
+        assert cert.c_spar_spare_m.hi >= float(np.max(vec.spar_spare_height_m)) - 1e-11
+        if bool(np.any(vec.hydro_valid)):
+            gme_v = vec.gm_eff_m[vec.hydro_valid]
+            assert cert.c_gm_eff_m.lo <= float(np.min(gme_v)) + 1e-11
+            assert cert.c_gm_eff_m.hi >= float(np.max(gme_v)) - 1e-11
+
+
+def test_suite7_m4_reference_dry_i55_matches_notebook_derivation() -> None:
+    """M4_REFERENCE_I55_KG_M2 must match the M4 notebook's 8,020.374 kg*m^2 derivation."""
+    from tribikos.physics import M4_REFERENCE_I55_KG_M2, compute_m4_reference_dry_i55_kg_m2
+    from tribikos.schemas import G_M_PER_S2
+
+    nb_geom = _parse_notebook_spar_geom()
+    rho = rho_sw(293.15, 0.035)
+    cyls = (
+        (nb_geom["R_c"], nb_geom["d_c"], -0.5 * nb_geom["d_c"]),
+        (nb_geom["R_s"], nb_geom["d_s"] - nb_geom["d_c"], -0.5 * (nb_geom["d_c"] + nb_geom["d_s"])),
+        (nb_geom["R_p"], nb_geom["d_p"] - nb_geom["d_s"], -0.5 * (nb_geom["d_s"] + nb_geom["d_p"])),
+    )
+    parts = [(rho * math.pi * r * r * h, h, z) for r, h, z in cyls]
+    m_kg = sum(m for m, _, _ in parts)
+    z_b = sum(m * z for m, _, z in parts) / m_kg
+    z_m = z_b + rho * math.pi * nb_geom["R_c"] ** 4 / (4.0 * m_kg)
+    z_g = nb_geom["z_G"]
+    c55 = m_kg * G_M_PER_S2 * (z_m - z_g)
+    a15 = m_kg * (z_b - z_g)
+    a55 = sum(m * ((z - z_g) ** 2 + h * h / 12.0) for m, h, z in parts) + (
+        (16.0 / 45.0) * rho * (nb_geom["R_p"] ** 5 - nb_geom["R_s"] ** 5)
+    )
+    i55_expected = (
+        c55 * (nb_geom["T_n_target_s"] / (2.0 * math.pi)) ** 2
+        + (a15**2) / (2.0 * m_kg)
+        - a55
+    )
+
+    assert i55_expected == pytest.approx(8020.374, abs=0.01)
+    assert M4_REFERENCE_I55_KG_M2 == pytest.approx(i55_expected, rel=1e-12)
+    assert compute_m4_reference_dry_i55_kg_m2() == pytest.approx(i55_expected, rel=1e-12)
+
+
+def test_suite7_seal_hydraulics_advisory_and_unclamped_fluid_depths() -> None:
+    """Verify gravity loop-seal unverified advisory + snapshot shortfall & unclamped fluid depth."""
+    sd = get_preset("san_diego_clear_summer")
+
+    # 1. Gravity loop seal without snapshot: unverified advisory
+    cfg_3 = sd.model_copy(update={"n_stages": 3, "aperture_area_m2": 4.0})
+    opts_gls = PackagingAssumptions(stage_seal_mode=StageSealMode.GRAVITY_LOOP_SEAL)
+    r_no_snap = evaluate_physical_feasibility(cfg_3, assumptions=opts_gls)
+    assert r_no_snap.seal_advisory.pressure_and_routing_verified is False
+    assert r_no_snap.seal_advisory.snapshot_max_delta_p_kpa is None
+    assert r_no_snap.seal_advisory.snapshot_head_shortfall_flag is False
+    assert "unverified in M5" in r_no_snap.seal_advisory.note
+
+    # 2. Gravity loop seal WITH Astra's 3-stage 4 m^2 Mojo snapshot -> flags ~18.8 kPa / 1.88 m!
+    if is_mojo_available():
+        diurnal = solve_diurnal_med_mojo(cfg_3)
+        temps = [sp.t_v_peak for sp in diurnal.stage_profiles[:3]]
+        r_snap = evaluate_physical_feasibility(
+            cfg_3, assumptions=opts_gls, stage_vapor_temps_k=temps
+        )
+        assert r_snap.seal_advisory.pressure_and_routing_verified is False
+        assert r_snap.seal_advisory.snapshot_max_delta_p_kpa is not None
+        assert r_snap.seal_advisory.snapshot_required_static_head_m is not None
+        assert r_snap.seal_advisory.snapshot_max_delta_p_kpa > 15.0
+        assert r_snap.seal_advisory.snapshot_required_static_head_m > 1.5
+        assert r_snap.seal_advisory.snapshot_head_shortfall_flag is True
+
+    # 3. Unclamped Stage-1 (~29.3 mm) & downstream stage (~8.3 mm) fluid depths
+    det = PackagingAssumptions.deterministic_nominal()
+    r6 = evaluate_physical_feasibility(sd, assumptions=det)
+    rho = r6.hydrostatics.rho_sw_kg_m3
+    s1_liq = next(
+        c for c in r6.mass_budget.components_nominal if "Stage-1 boiling seawater" in c.name
+    )
+    h_fluid_1_expected = (12.0 / rho) / 0.400
+    assert h_fluid_1_expected == pytest.approx(0.0292708, abs=1e-5)
+    assert (s1_liq.z_top_m - s1_liq.z_bottom_m) == pytest.approx(h_fluid_1_expected, rel=1e-12)
+    assert s1_liq.z_cm_m == pytest.approx(s1_liq.z_bottom_m + 0.5 * h_fluid_1_expected, rel=1e-12)
+
+    s2_liq = next(
+        c for c in r6.mass_budget.components_nominal if "MED Stage 2 brine tray liquid" in c.name
+    )
+    h_fluid_2_expected = (1.8 / rho) / r6.areas.spar_usable_area_m2
+    assert h_fluid_2_expected == pytest.approx(0.00827, abs=1e-4)
+    assert (s2_liq.z_top_m - s2_liq.z_bottom_m) == pytest.approx(h_fluid_2_expected, rel=1e-12)
+    assert s2_liq.z_cm_m == pytest.approx(s2_liq.z_bottom_m + 0.5 * h_fluid_2_expected, rel=1e-12)
+
 

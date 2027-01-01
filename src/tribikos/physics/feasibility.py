@@ -29,6 +29,7 @@ Key engineering guardrails:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import Literal
@@ -36,8 +37,8 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from tribikos.physics.seawater import rho_sw
-from tribikos.schemas import RHO_DISTILLATE_REF_KG_M3, SimulationConfig
+from tribikos.physics.seawater import p_sat_w, rho_sw
+from tribikos.schemas import G_M_PER_S2, RHO_DISTILLATE_REF_KG_M3, SimulationConfig
 
 # ---------------------------------------------------------------------------
 # Locked Material & Structural Constants (Base SI)
@@ -59,7 +60,6 @@ DAMPING_PLATE_RIB_FACTOR: float = 1.30
 DOME_CURVED_SURFACE_FACTOR: float = 1.35
 DOME_HEIGHT_TO_DIAMETER_RATIO: float = 0.45
 M4_REFERENCE_Z_G_M: float = -1.600
-M4_REFERENCE_I55_KG_M2: float = 5407.1
 M4_REFERENCE_T_SEA_K: float = 293.15
 M4_REFERENCE_S_SEA_KG_KG: float = 0.035
 M4_REFERENCE_T_N_PITCH_S: float = 14.0
@@ -203,7 +203,8 @@ STAGE_HEIGHT_PRESETS: dict[StageSealMode, UncertainRange] = {
         0.62,
         0.70,
         "m",
-        "Passive hydrostatic U-trap loop seal holding ~6 kPa inter-stage dP (~0.60 m head)",
+        "Assumed geometric stage envelope for passive gravity loop seal (~5.5-7.0 kPa "
+        "max single-module static head; inter-stage dP capacity & U-leg routing unverified in M5)",
     ),
 }
 
@@ -320,6 +321,48 @@ def compute_hull_hydrostatics(
         bm_m=bm,
         z_m_m=z_m,
     )
+
+
+def compute_m4_reference_dry_i55_kg_m2(
+    hull: SparHullGeometry = REFERENCE_SPAR_HULL,
+    *,
+    assumed_z_g_m: float = M4_REFERENCE_Z_G_M,
+    t_n_pitch_s: float = M4_REFERENCE_T_N_PITCH_S,
+    t_sea_k: float = M4_REFERENCE_T_SEA_K,
+    s_sea_kg_kg: float = M4_REFERENCE_S_SEA_KG_KG,
+) -> float:
+    """Compute M4 tuned dry pitch inertia ``I_55`` matching ``colab_level2_surrogate.ipynb``."""
+    hydro = compute_hull_hydrostatics(hull=hull, t_sea_k=t_sea_k, s_sea_kg_kg=s_sea_kg_kg)
+    rho = hydro.rho_sw_kg_m3
+    m_kg = hydro.m_disp_kg
+    gm_l = hydro.z_m_m - assumed_z_g_m
+    c55 = m_kg * G_M_PER_S2 * gm_l
+
+    segments = (
+        (hull.collar_radius_m, -hull.collar_draft_m, 0.0),
+        (hull.spar_radius_m, -hull.spar_bottom_depth_m, -hull.collar_draft_m),
+        (hull.plate_radius_m, -hull.plate_bottom_depth_m, -hull.spar_bottom_depth_m),
+    )
+    a11 = 0.0
+    a15 = 0.0
+    a55_cyl = 0.0
+    for r_seg, z_lo, z_hi in segments:
+        u_lo = z_lo - assumed_z_g_m
+        u_hi = z_hi - assumed_z_g_m
+        a_lin = rho * math.pi * r_seg**2
+        a11 += a_lin * (u_hi - u_lo)
+        a15 += a_lin * 0.5 * (u_hi**2 - u_lo**2)
+        a55_cyl += a_lin * (1.0 / 3.0) * (u_hi**3 - u_lo**3)
+    a55_plate = (16.0 / 45.0) * rho * (hull.plate_radius_m**5 - hull.spar_radius_m**5)
+    a55 = a55_cyl + a55_plate
+
+    omega_n = 2.0 * math.pi / t_n_pitch_s
+    i55_eff = c55 / (omega_n**2)
+    return i55_eff + (a15**2) / (m_kg + a11) - a55
+
+
+# Derived M4 tuned dry pitch inertia (~8,020.374 kg*m^2 at 293.15 K, 0.035 kg/kg, T_n = 14.0 s)
+M4_REFERENCE_I55_KG_M2: float = compute_m4_reference_dry_i55_kg_m2()
 
 
 @dataclass(frozen=True, slots=True)
@@ -698,6 +741,20 @@ class StabilitySummary:
 
 
 @dataclass(frozen=True, slots=True)
+class SealHydraulicsAdvisory:
+    """Inter-stage seal hydraulic head & U-leg routing advisory (unverified in M5 for loop seal)."""
+
+    seal_mode: StageSealMode
+    pressure_and_routing_verified: bool
+    max_single_module_static_head_m: float
+    max_single_module_static_head_kpa: float
+    snapshot_max_delta_p_kpa: float | None
+    snapshot_required_static_head_m: float | None
+    snapshot_head_shortfall_flag: bool
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
 class PhysicalFeasibilityReport:
     """Complete Milestone 5 packaging, mass budget, and hydrostatic stability report (base SI)."""
 
@@ -717,6 +774,7 @@ class PhysicalFeasibilityReport:
     mass_budget: MassBudgetSummary
     stability: StabilitySummary
     section_geometry: ScaleSectionGeometry
+    seal_advisory: SealHydraulicsAdvisory
     m4_rao_reference_only: bool
     m4_rao_reference_reason: str
     missing_inputs: tuple[str, ...]
@@ -809,20 +867,24 @@ def _evaluate_realization(
     a_spar_usable = 0.25 * math.pi * max(d_spar_usable, 0.0) ** 2
     a_spar_gross = math.pi * hull.spar_radius_m**2
 
-    spar_rx_gross_margin = hull.spar_diameter_m - d_win
-    spar_rx_usable_margin = d_spar_usable - d_win
+    # One-sided radial margins (m per side = (D_bore - D_win) / 2)
+    spar_rx_gross_margin = 0.5 * (hull.spar_diameter_m - d_win)
+    spar_rx_usable_margin = 0.5 * (d_spar_usable - d_win)
     spar_rx_fits = (spar_rx_gross_margin >= 0.0) and (spar_rx_usable_margin >= 0.0)
 
-    collar_rx_radial_margin = d_collar_usable - d_win
+    collar_rx_radial_margin = 0.5 * (d_collar_usable - d_win)
     d_pool_1 = max(0.10, min(max(d_collar_usable, 0.10), max(d_win, 0.50)))
     r_pool_1 = 0.5 * d_pool_1
+    a_pool_1 = math.pi * r_pool_1**2
     v_pool_1 = config.holdup_mass_1_kg / rho_sea
-    h_pool_1 = max(0.035, v_pool_1 / (math.pi * r_pool_1**2))
+    # Actual unclamped fluid depth vs minimum 35 mm dry structural receiver pan height
+    h_fluid_1 = v_pool_1 / max(a_pool_1, 1.0e-9)
+    h_pan_1 = max(0.035, h_fluid_1)
     h_collar_req = (
         WINDOW_FLANGE_HEIGHT_M
         + t_win
         + p.h_stage1_head
-        + h_pool_1
+        + h_pan_1
         + p.t_ins
         + p.t_shell_c
     )
@@ -1127,11 +1189,12 @@ def _evaluate_realization(
         )
 
     z_pool1_bot = -hull.collar_draft_m + p.t_shell_c + p.t_ins
-    z_pool1_top = z_pool1_bot + h_pool_1
-    a_pan_1 = math.pi * r_pool_1**2 + 2.0 * math.pi * r_pool_1 * (h_pool_1 + 0.060)
+    z_pool1_fluid_top = z_pool1_bot + h_fluid_1
+    z_pan1_top = z_pool1_bot + h_pan_1
+    a_pan_1 = a_pool_1 + 2.0 * math.pi * r_pool_1 * (h_pan_1 + 0.060)
     m_stage1_hw = a_pan_1 * 0.002 * RHO_CUNI_90_10_KG_M3 + 4.5
-    z_s1_hw_top = z_pool1_top + p.h_stage1_head
-    z_s1_hw_cm = z_pool1_bot + 0.5 * (h_pool_1 + p.h_stage1_head)
+    z_s1_hw_top = z_pan1_top + p.h_stage1_head
+    z_s1_hw_cm = z_pool1_bot + 0.5 * (h_pan_1 + p.h_stage1_head)
     components.append(
         ComponentMassEntry(
             name="Stage-1 absorber basin & demister hardware",
@@ -1140,7 +1203,10 @@ def _evaluate_realization(
             z_bottom_m=z_pool1_bot,
             z_top_m=z_s1_hw_top,
             z_cm_m=z_s1_hw_cm,
-            origin="90-10 CuNi volumetric basin (2 mm) + stainless wire-mesh demister & ring",
+            origin=(
+                "90-10 CuNi volumetric basin (min 35 mm pan structural reservation, 2 mm wall) "
+                "+ stainless wire-mesh demister & ring"
+            ),
         )
     )
     inertia_terms.append((m_stage1_hw, z_pool1_bot, z_s1_hw_top, z_s1_hw_cm, 0.0, r_pool_1))
@@ -1150,17 +1216,20 @@ def _evaluate_realization(
             category="operating_liquid",
             mass_kg=config.holdup_mass_1_kg,
             z_bottom_m=z_pool1_bot,
-            z_top_m=z_pool1_top,
-            z_cm_m=0.5 * (z_pool1_bot + z_pool1_top),
-            origin="SimulationConfig.holdup_mass_1_kg (12.0 kg default thermal inventory)",
+            z_top_m=z_pool1_fluid_top,
+            z_cm_m=z_pool1_bot + 0.5 * h_fluid_1,
+            origin=(
+                "SimulationConfig.holdup_mass_1_kg (unclamped fluid depth "
+                f"{1000.0 * h_fluid_1:.1f} mm over {a_pool_1:.3f} m^2)"
+            ),
         )
     )
     inertia_terms.append(
         (
             config.holdup_mass_1_kg,
             z_pool1_bot,
-            z_pool1_top,
-            0.5 * (z_pool1_bot + z_pool1_top),
+            z_pool1_fluid_top,
+            z_pool1_bot + 0.5 * h_fluid_1,
             0.0,
             r_pool_1,
         )
@@ -1170,7 +1239,7 @@ def _evaluate_realization(
             label="Stage-1 Brine Pool (M_1)",
             category="liquid",
             z_bottom_m=z_pool1_bot,
-            z_top_m=z_pool1_top,
+            z_top_m=z_pool1_fluid_top,
             r_inner_m=0.0,
             r_outer_m=r_pool_1,
         )
@@ -1279,6 +1348,7 @@ def _evaluate_realization(
         math.pi * max(d_spar_usable, 0.10) * 0.080 * WALL_SHEET_THICKNESS_M * RHO_CUNI_90_10_KG_M3
     )
     m_stage_dry_each = m_wall_sheet_per_stage + m_tray_rim_per_stage + seal_hw_kg
+    h_fluid_stage = (p.m_stage_liquid / rho_sea) / max(a_spar_usable, 1.0e-6)
 
     z_cursor = z_aux_bot
     for stage_num in range(2, n_stages + 1):
@@ -1296,7 +1366,7 @@ def _evaluate_realization(
                 z_cm_m=z_st_cm,
                 origin=(
                     f"90-10 CuNi wall/fins (max(A_wall, A_spar_usable), 1.5 mm) + "
-                    f"{assumptions.stage_seal_mode.value} hardware"
+                    f"80 mm structural splash-lip rim + {assumptions.stage_seal_mode.value} hw"
                 ),
             )
         )
@@ -1307,13 +1377,23 @@ def _evaluate_realization(
                 category="operating_liquid",
                 mass_kg=p.m_stage_liquid,
                 z_bottom_m=z_st_bot,
-                z_top_m=z_st_bot + 0.040,
-                z_cm_m=z_st_bot + 0.020,
-                origin="Downstream stage boiling tray + inter-stage seal liquid inventory",
+                z_top_m=z_st_bot + h_fluid_stage,
+                z_cm_m=z_st_bot + 0.5 * h_fluid_stage,
+                origin=(
+                    "Downstream stage boiling brine tray liquid "
+                    f"(unclamped depth {1000.0 * h_fluid_stage:.1f} mm inside 80 mm splash rim)"
+                ),
             )
         )
         inertia_terms.append(
-            (p.m_stage_liquid, z_st_bot, z_st_bot + 0.040, z_st_bot + 0.020, 0.0, r_stage_vis)
+            (
+                p.m_stage_liquid,
+                z_st_bot,
+                z_st_bot + h_fluid_stage,
+                z_st_bot + 0.5 * h_fluid_stage,
+                0.0,
+                r_stage_vis,
+            )
         )
         blocks.append(
             ScaleSectionBlock(
@@ -1420,12 +1500,12 @@ def _evaluate_realization(
             collar_rx_radial_margin,
             "Collar receiver radial clearance",
             (
-                f"Receiver window D_win={d_win:.3f} m vs usable collar bore "
-                f"D_c,usable={d_collar_usable:.3f} m (spar placement rejected at "
-                f"D_s={hull.spar_diameter_m:.3f} m)"
+                f"One-sided radial gap {collar_rx_radial_margin:+.3f} m "
+                f"(R_win={r_win:.3f} m vs usable collar radius {0.5 * d_collar_usable:.3f} m; "
+                f"spar placement rejected at R_s={hull.spar_radius_m:.3f} m)"
                 if not spar_rx_fits
-                else f"Receiver window D_win={d_win:.3f} m vs usable collar bore "
-                f"D_c,usable={d_collar_usable:.3f} m"
+                else f"One-sided radial gap {collar_rx_radial_margin:+.3f} m "
+                f"(R_win={r_win:.3f} m vs usable collar radius {0.5 * d_collar_usable:.3f} m)"
             ),
         ),
         (
@@ -1697,13 +1777,15 @@ def _evaluate_corners_vectorized(
     d_spar_usable = 2.0 * (hull.spar_radius_m - t_shell_s - t_ins - c_service)
     a_spar_usable = 0.25 * math.pi * np.maximum(d_spar_usable, 0.0) ** 2
 
-    collar_rx_radial_margin = d_collar_usable - d_win
+    collar_rx_radial_margin = 0.5 * (d_collar_usable - d_win)
     d_pool_1 = np.maximum(0.10, np.minimum(np.maximum(d_collar_usable, 0.10), max(d_win, 0.50)))
     r_pool_1 = 0.5 * d_pool_1
+    a_pool_1 = math.pi * r_pool_1**2
     v_pool_1 = config.holdup_mass_1_kg / rho_sea
-    h_pool_1 = np.maximum(0.035, v_pool_1 / (math.pi * r_pool_1**2))
+    h_fluid_1 = v_pool_1 / np.maximum(a_pool_1, 1.0e-9)
+    h_pan_1 = np.maximum(0.035, h_fluid_1)
     h_collar_req = (
-        WINDOW_FLANGE_HEIGHT_M + t_win + h_stage1_head + h_pool_1 + t_ins + t_shell_c
+        WINDOW_FLANGE_HEIGHT_M + t_win + h_stage1_head + h_pan_1 + t_ins + t_shell_c
     )
     collar_rx_axial_margin = hull.collar_total_height_m - h_collar_req
 
@@ -1779,11 +1861,11 @@ def _evaluate_corners_vectorized(
     mz_window = m_window_total * z_win_cm
 
     z_pool1_bot = -hull.collar_draft_m + t_shell_c + t_ins
-    a_pan_1 = math.pi * r_pool_1**2 + 2.0 * math.pi * r_pool_1 * (h_pool_1 + 0.060)
+    a_pan_1 = a_pool_1 + 2.0 * math.pi * r_pool_1 * (h_pan_1 + 0.060)
     m_stage1_hw = a_pan_1 * 0.002 * RHO_CUNI_90_10_KG_M3 + 4.5
-    mz_stage1_hw = m_stage1_hw * (z_pool1_bot + 0.5 * (h_pool_1 + h_stage1_head))
+    mz_stage1_hw = m_stage1_hw * (z_pool1_bot + 0.5 * (h_pan_1 + h_stage1_head))
     m_liq_1 = config.holdup_mass_1_kg
-    mz_liq_1 = m_liq_1 * (z_pool1_bot + 0.5 * h_pool_1)
+    mz_liq_1 = m_liq_1 * (z_pool1_bot + 0.5 * h_fluid_1)
 
     h_ins_spar = n_down * h_stage_eff
     m_ins_c_wall = (
@@ -1811,9 +1893,10 @@ def _evaluate_corners_vectorized(
     )
     m_stages_dry = n_down * m_stage_dry_each
     mz_stages_dry = m_stages_dry * (z_aux_bot - 0.5 * n_down * h_stage_eff)
+    h_fluid_stage = (m_stage_liquid / rho_sea) / np.maximum(a_spar_usable, 1.0e-6)
     m_stages_liq = n_down * m_stage_liquid
     mz_stages_liq = (
-        m_stages_liq * (z_aux_bot - 0.5 * (n_down + 1) * h_stage_eff + 0.020)
+        m_stages_liq * (z_aux_bot - 0.5 * (n_down + 1) * h_stage_eff + 0.5 * h_fluid_stage)
         if n_down > 0
         else np.zeros_like(t_shell_c)
     )
@@ -1952,42 +2035,484 @@ def _evaluate_corners_vectorized(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Interval:
+    """Closed real interval ``[lo, hi]`` for certified natural interval arithmetic."""
+
+    lo: float
+    hi: float
+
+    @classmethod
+    def point(cls, val: float) -> _Interval:
+        return cls(val, val)
+
+    @classmethod
+    def from_range(cls, rng: UncertainRange) -> _Interval:
+        return cls(rng.low, rng.high)
+
+    def __add__(self, other: _Interval | float) -> _Interval:
+        if isinstance(other, _Interval):
+            return _Interval(self.lo + other.lo, self.hi + other.hi)
+        return _Interval(self.lo + other, self.hi + other)
+
+    def __radd__(self, other: float) -> _Interval:
+        return _Interval(other + self.lo, other + self.hi)
+
+    def __sub__(self, other: _Interval | float) -> _Interval:
+        if isinstance(other, _Interval):
+            return _Interval(self.lo - other.hi, self.hi - other.lo)
+        return _Interval(self.lo - other, self.hi - other)
+
+    def __rsub__(self, other: float) -> _Interval:
+        return _Interval(other - self.hi, other - self.lo)
+
+    def __neg__(self) -> _Interval:
+        return _Interval(-self.hi, -self.lo)
+
+    def __mul__(self, other: _Interval | float) -> _Interval:
+        if isinstance(other, _Interval):
+            prods = (
+                self.lo * other.lo,
+                self.lo * other.hi,
+                self.hi * other.lo,
+                self.hi * other.hi,
+            )
+            return _Interval(min(prods), max(prods))
+        a = self.lo * other
+        b = self.hi * other
+        return _Interval(min(a, b), max(a, b))
+
+    def __rmul__(self, other: float) -> _Interval:
+        return self.__mul__(other)
+
+    def __truediv__(self, other: _Interval | float) -> _Interval:
+        if isinstance(other, _Interval):
+            if other.lo <= 0.0:
+                raise ValueError(f"Interval division requires positive divisor: {other}")
+            return self * _Interval(1.0 / other.hi, 1.0 / other.lo)
+        if other <= 0.0:
+            raise ValueError(f"Scalar division requires positive divisor: {other}")
+        return _Interval(self.lo / other, self.hi / other)
+
+    def __rtruediv__(self, other: float) -> _Interval:
+        if self.lo <= 0.0:
+            raise ValueError(f"Reciprocal requires positive interval: {self}")
+        return _Interval.point(other) * _Interval(1.0 / self.hi, 1.0 / self.lo)
+
+    def sq(self) -> _Interval:
+        if self.lo >= 0.0:
+            return _Interval(self.lo * self.lo, self.hi * self.hi)
+        if self.hi <= 0.0:
+            return _Interval(self.hi * self.hi, self.lo * self.lo)
+        return _Interval(0.0, max(self.lo * self.lo, self.hi * self.hi))
+
+    def pow4(self) -> _Interval:
+        return self.sq().sq()
+
+    def max_const(self, val: float) -> _Interval:
+        return _Interval(max(self.lo, val), max(self.hi, val))
+
+    def min_const(self, val: float) -> _Interval:
+        return _Interval(min(self.lo, val), min(self.hi, val))
+
+    def max_iv(self, other: _Interval) -> _Interval:
+        return _Interval(max(self.lo, other.lo), max(self.hi, other.hi))
+
+    def min_iv(self, other: _Interval) -> _Interval:
+        return _Interval(min(self.lo, other.lo), min(self.hi, other.hi))
+
+
+@dataclass(frozen=True, slots=True)
+class _CertifiedConstraintBounds:
+    """Certified continuous-box interval bounds ``[lo, hi]`` on all 7 elementary constraints."""
+
+    c_collar_radial_m: _Interval
+    c_collar_axial_m: _Interval
+    c_spar_spare_m: _Interval
+    c_overweight_kg: _Interval
+    c_avail_bay_m: _Interval
+    c_ballast_cap_kg: _Interval
+    c_gm_eff_m: _Interval
+
+
+def _evaluate_interval_bounds(
+    config: SimulationConfig,
+    hull: SparHullGeometry,
+    hydro: HullHydrostatics,
+    assumptions: PackagingAssumptions,
+    ranges: tuple[UncertainRange, ...],
+) -> _CertifiedConstraintBounds:
+    """Compute certified interval enclosures for all 7 elementary constraints over box ``B``."""
+    iv = tuple(_Interval.from_range(r) for r in ranges)
+    (
+        t_shell_c,
+        t_shell_s,
+        stiffener_factor,
+        t_ins,
+        c_service,
+        h_stage,
+        h_stage1_head,
+        m_stage_liquid,
+        dome_areal_mass,
+        outrigger_areal_mass,
+        m_aux,
+        h_aux,
+        h_cond_base,
+        rho_ballast,
+    ) = iv
+
+    n_stages = config.n_stages
+    n_down = n_stages - 1
+    rho_sea = hydro.rho_sw_kg_m3
+    m_disp = hydro.m_disp_kg
+
+    d_ap = 2.0 * math.sqrt(config.aperture_area_m2 / math.pi)
+    h_dome = DOME_HEIGHT_TO_DIAMETER_RATIO * d_ap
+    collar_footprint_m2 = math.pi * hull.collar_radius_m**2
+    overhang_area = max(0.0, config.aperture_area_m2 - collar_footprint_m2)
+
+    a_abs = config.aperture_area_m2 / config.concentration_ratio
+    d_win = 2.0 * math.sqrt(a_abs / math.pi)
+    r_win = 0.5 * d_win
+    t_win = max(0.010, 0.081 * r_win)
+
+    # 1. Internal bores & collar constraints (exact linear forms in t_shell, t_ins, c_service)
+    d_collar_usable = (hull.collar_radius_m - t_shell_c - t_ins - c_service) * 2.0
+    d_spar_inner = (hull.spar_radius_m - t_shell_s) * 2.0
+    a_spar_inner = d_spar_inner.max_const(0.0).sq() * (0.25 * math.pi)
+    d_spar_usable = (hull.spar_radius_m - t_shell_s - t_ins - c_service) * 2.0
+    a_spar_usable = d_spar_usable.max_const(0.0).sq() * (0.25 * math.pi)
+
+    c_collar_radial = (d_collar_usable - d_win) * 0.5
+
+    d_pool_1 = d_collar_usable.max_const(0.10).min_const(max(d_win, 0.50)).max_const(0.10)
+    r_pool_1 = d_pool_1 * 0.5
+    a_pool_1 = r_pool_1.sq() * math.pi
+    v_pool_1 = config.holdup_mass_1_kg / rho_sea
+    h_fluid_1 = v_pool_1 / a_pool_1.max_const(1.0e-9)
+    h_pan_1 = h_fluid_1.max_const(0.035)
+    h_collar_req = (
+        WINDOW_FLANGE_HEIGHT_M + t_win + h_stage1_head + h_pan_1 + t_ins + t_shell_c
+    )
+    c_collar_axial = hull.collar_total_height_m - h_collar_req
+
+    # 2. Folded HX & spar stack
+    a_wall_excess = (config.a_wall_m2 - a_spar_usable).max_const(0.0)
+    if a_wall_excess.hi > 0.0:
+        dh_hx = a_wall_excess / (a_spar_usable.max_const(1.0e-6) * FIN_PACKING_DENSITY_M2_M3)
+    else:
+        dh_hx = _Interval.point(0.0)
+    h_stage_eff = h_stage + dh_hx
+
+    h_cond_min = config.a_hull_m2 / (d_spar_inner.max_const(0.10) * math.pi)
+    h_cond = h_cond_base.max_iv(h_cond_min)
+    if assumptions.retained_product_mass_kg > 0.0:
+        v_storage_m3 = assumptions.retained_product_mass_kg / RHO_DISTILLATE_REF_KG_M3
+        h_storage = v_storage_m3 / a_spar_inner.max_const(1.0e-9)
+    else:
+        h_storage = _Interval.point(0.0)
+
+    h_stack = h_aux + h_stage_eff * float(n_down) + h_cond + h_storage + BOTTOM_ENDCAP_HEIGHT_M
+    h_spar_pre_ballast = hull.spar_length_m - h_stack
+    c_avail_bay = h_spar_pre_ballast - assumptions.ballast_z_offset_m
+    avail_ballast_height = c_avail_bay.max_const(0.0)
+    avail_ballast_vol = avail_ballast_height * a_spar_inner
+
+    # 3. Component masses & vertical centroids (grouped cleanly to minimize wrapping)
+    m_dome = dome_areal_mass * (DOME_CURVED_SURFACE_FACTOR * config.aperture_area_m2)
+    z_dome_cm = _Interval.point(hull.freeboard_height_m + 0.35 * h_dome)
+
+    m_outrigger = (
+        outrigger_areal_mass * overhang_area if overhang_area > 0.0 else _Interval.point(0.0)
+    )
+    z_outrigger_cm = _Interval.point(hull.freeboard_height_m)
+
+    a_c_wall = 2.0 * math.pi * hull.collar_radius_m * hull.collar_total_height_m
+    a_c_step = math.pi * (hull.collar_radius_m**2 - hull.spar_radius_m**2)
+    a_c_deck = max(0.0, math.pi * (hull.collar_radius_m**2 - min(r_win, hull.collar_radius_m) ** 2))
+    scale_c = t_shell_c * stiffener_factor * RHO_STEEL_316L_KG_M3
+    m_c_wall = scale_c * a_c_wall
+    m_c_step = scale_c * a_c_step
+    m_c_deck = scale_c * a_c_deck
+    m_collar = scale_c * (a_c_wall + a_c_step + a_c_deck)
+    z_c_wall = 0.5 * (hull.freeboard_height_m - hull.collar_draft_m)
+    z_collar_cm_val = (
+        a_c_wall * z_c_wall + a_c_step * (-hull.collar_draft_m) + a_c_deck * hull.freeboard_height_m
+    ) / (a_c_wall + a_c_step + a_c_deck)
+    z_collar_cm = _Interval.point(z_collar_cm_val)
+
+    a_s_wall = 2.0 * math.pi * hull.spar_radius_m * hull.spar_length_m
+    a_s_bot = math.pi * hull.spar_radius_m**2
+    scale_s = t_shell_s * stiffener_factor * RHO_STEEL_316L_KG_M3
+    m_spar = scale_s * (a_s_wall + a_s_bot)
+    z_s_wall = -0.5 * (hull.collar_draft_m + hull.spar_bottom_depth_m)
+    z_spar_cm_val = (a_s_wall * z_s_wall + a_s_bot * (-hull.spar_bottom_depth_m)) / (
+        a_s_wall + a_s_bot
+    )
+    z_spar_cm = _Interval.point(z_spar_cm_val)
+
+    a_plate_skin = (
+        2.0 * math.pi * (hull.plate_radius_m**2 - hull.spar_radius_m**2)
+        + 2.0 * math.pi * hull.plate_radius_m * hull.plate_thickness_m
+    )
+    m_plate = (
+        t_shell_c * (a_plate_skin * RHO_STEEL_316L_KG_M3 * DAMPING_PLATE_RIB_FACTOR)
+        + hydro.v_plate_m3 * RHO_SYNTACTIC_FOAM_KG_M3
+    )
+    z_plate_cm = _Interval.point(-0.5 * (hull.spar_bottom_depth_m + hull.plate_bottom_depth_m))
+
+    m_window_val = (
+        math.pi * r_win**2 * t_win * RHO_QUARTZ_KG_M3
+        + 2.0 * math.pi * r_win * 0.040 * 0.012 * RHO_STEEL_316L_KG_M3
+    )
+    m_window = _Interval.point(m_window_val)
+    z_win_cm = _Interval.point(hull.freeboard_height_m - WINDOW_UPPER_BEZEL_M - 0.5 * t_win)
+
+    z_pool1_bot = -hull.collar_draft_m + t_shell_c + t_ins
+    a_pan_1 = a_pool_1 + r_pool_1 * (h_pan_1 + 0.060) * (2.0 * math.pi)
+    m_stage1_hw = a_pan_1 * (0.002 * RHO_CUNI_90_10_KG_M3) + 4.5
+    z_stage1_hw_cm = z_pool1_bot + (h_pan_1 + h_stage1_head) * 0.5
+    m_liq_1 = _Interval.point(config.holdup_mass_1_kg)
+    z_liq_1_cm = z_pool1_bot + h_fluid_1 * 0.5
+
+    h_ins_spar = h_stage_eff * float(n_down)
+    m_ins_c_wall = (
+        (hull.collar_radius_m - t_shell_c)
+        * t_ins
+        * (2.0 * math.pi * hull.collar_total_height_m * RHO_PIR_INSULATION_KG_M3)
+    )
+    m_ins_c_step = t_ins * (a_c_step * RHO_PIR_INSULATION_KG_M3)
+    m_ins_s = (
+        (hull.spar_radius_m - t_shell_s)
+        * h_ins_spar
+        * t_ins
+        * (2.0 * math.pi * RHO_PIR_INSULATION_KG_M3)
+    )
+    z_ins_c_wall_cm = _Interval.point(z_c_wall)
+    z_ins_c_step_cm = _Interval.point(-hull.collar_draft_m)
+    z_ins_s_cm = -hull.collar_draft_m - h_aux - h_ins_spar * 0.5
+
+    z_aux_bot = -hull.collar_draft_m - h_aux
+    z_aux_cm = -hull.collar_draft_m - h_aux * 0.5
+
+    seal_hw_kg = 3.5 if assumptions.stage_seal_mode is StageSealMode.FLOAT_ORIFICE else 6.0
+    m_stage_dry_each = (
+        a_spar_usable.max_const(config.a_wall_m2) * (WALL_SHEET_THICKNESS_M * RHO_CUNI_90_10_KG_M3)
+        + d_spar_usable.max_const(0.10)
+        * (math.pi * 0.080 * WALL_SHEET_THICKNESS_M * RHO_CUNI_90_10_KG_M3)
+        + seal_hw_kg
+    )
+    m_stages_dry = m_stage_dry_each * float(n_down)
+    z_stages_dry_cm = z_aux_bot - h_stage_eff * (0.5 * float(n_down))
+    h_fluid_stage = (m_stage_liquid / rho_sea) / a_spar_usable.max_const(1.0e-6)
+    m_stages_liq = m_stage_liquid * float(n_down)
+    z_stages_liq_cm = (
+        z_aux_bot - h_stage_eff * (0.5 * float(n_down + 1)) + h_fluid_stage * 0.5
+        if n_down > 0
+        else _Interval.point(0.0)
+    )
+
+    z_cond_top = z_aux_bot - h_stage_eff * float(n_down)
+    z_cond_bot = z_cond_top - h_cond
+    m_cond = _Interval.point(max(config.a_hull_m2, 0.25) * 0.002 * RHO_CUNI_90_10_KG_M3 + 12.0)
+    z_cond_cm = z_cond_top - h_cond * 0.5
+
+    m_storage = _Interval.point(assumptions.retained_product_mass_kg)
+    z_storage_cm = z_cond_bot - h_storage * 0.5
+
+    # Exact total unballasted mass & elementary balance constraints
+    dry_mass = (
+        m_dome
+        + m_outrigger
+        + m_collar
+        + m_spar
+        + m_plate
+        + m_window
+        + m_stage1_hw
+        + m_ins_c_wall
+        + m_ins_c_step
+        + m_ins_s
+        + m_aux
+        + m_stages_dry
+        + m_cond
+    )
+    liquid_mass = m_liq_1 + m_stages_liq + m_storage
+    unballasted_mass = dry_mass + liquid_mass
+    req_ballast_mass = m_disp - unballasted_mass
+
+    c_overweight = (m_disp + assumptions.draft_balance_tol_kg) - unballasted_mass
+    req_ballast_pos = req_ballast_mass.max_const(0.0)
+    req_ballast_vol = req_ballast_pos / rho_ballast
+    ballast_height = req_ballast_vol / a_spar_inner.max_const(1.0e-9)
+    c_spar_spare = h_spar_pre_ballast - (ballast_height + assumptions.ballast_z_offset_m)
+    c_ballast_cap = avail_ballast_vol * rho_ballast - req_ballast_pos
+
+    # 4. Certified GM_eff interval bound using exact ballast-referenced regrouping
+    #    z_G = z_bal + (1 / M_disp) * sum_i m_i * (z_i - z_bal)  when M_bal >= 0
+    z_bal_bot = (
+        -hull.spar_bottom_depth_m + BOTTOM_ENDCAP_HEIGHT_M + assumptions.ballast_z_offset_m
+    )
+    # On any balanced realization, ballast height cannot exceed available bay height
+    h_bal_valid = ballast_height.min_iv(avail_ballast_height)
+    z_bal_cm = z_bal_bot + h_bal_valid * 0.5
+
+    mass_centroid_pairs: tuple[tuple[_Interval, _Interval], ...] = (
+        (m_dome, z_dome_cm),
+        (m_outrigger, z_outrigger_cm),
+        (m_collar, z_collar_cm),
+        (m_spar, z_spar_cm),
+        (m_plate, z_plate_cm),
+        (m_window, z_win_cm),
+        (m_stage1_hw, z_stage1_hw_cm),
+        (m_liq_1, z_liq_1_cm),
+        (m_ins_c_wall, z_ins_c_wall_cm),
+        (m_ins_c_step, z_ins_c_step_cm),
+        (m_ins_s, z_ins_s_cm),
+        (m_aux, z_aux_cm),
+        (m_stages_dry, z_stages_dry_cm),
+        (m_stages_liq, z_stages_liq_cm),
+        (m_cond, z_cond_cm),
+        (m_storage, z_storage_cm),
+    )
+
+    if req_ballast_mass.lo >= 0.0:
+        # Exact M_total == M_disp identity -> zero spurious ballast-subtraction wrapping!
+        delta_mz = _Interval.point(0.0)
+        for m_i, z_i in mass_centroid_pairs:
+            if m_i.hi > 0.0 or m_i.lo < 0.0:
+                delta_mz = delta_mz + m_i * (z_i - z_bal_cm)
+        z_g_iv = z_bal_cm + delta_mz / m_disp
+        m_tot_iv = _Interval.point(m_disp)
+    else:
+        mz_unbal_iv = _Interval.point(0.0)
+        for m_i, z_i in mass_centroid_pairs:
+            if m_i.hi > 0.0 or m_i.lo < 0.0:
+                mz_unbal_iv = mz_unbal_iv + m_i * z_i
+        m_tot_iv = _Interval(m_disp, m_disp + assumptions.draft_balance_tol_kg)
+        z_g_iv = (mz_unbal_iv + req_ballast_pos * z_bal_cm) / m_tot_iv
+
+    i_fs_1_iv = r_pool_1.pow4() * (0.25 * math.pi)
+    i_fs_tray_iv = (d_spar_usable.max_const(0.0) * 0.5).pow4() * (0.25 * math.pi)
+    baffle_sq = float(assumptions.free_surface_baffle_count**2)
+    gm_fsc_iv = (i_fs_1_iv + i_fs_tray_iv * float(n_down)) * rho_sea / (m_tot_iv * baffle_sq)
+    c_gm_eff = (hydro.z_m_m - z_g_iv) - gm_fsc_iv
+
+    # Silence unused local aliases kept for structural clarity
+    _ = (m_c_wall, m_c_step, m_c_deck)
+
+    return _CertifiedConstraintBounds(
+        c_collar_radial_m=c_collar_radial,
+        c_collar_axial_m=c_collar_axial,
+        c_spar_spare_m=c_spar_spare,
+        c_overweight_kg=c_overweight,
+        c_avail_bay_m=c_avail_bay,
+        c_ballast_cap_kg=c_ballast_cap,
+        c_gm_eff_m=c_gm_eff,
+    )
+
+
+def _build_seal_advisory(
+    config: SimulationConfig,
+    hydro: HullHydrostatics,
+    opts: PackagingAssumptions,
+    stage_height_range: UncertainRange | None,
+    stage_vapor_temps_k: Sequence[float] | None,
+) -> SealHydraulicsAdvisory:
+    """Build inter-stage hydraulic seal qualification & optional thermal snapshot dP check."""
+    mode = opts.stage_seal_mode
+    h_max = (
+        stage_height_range.high
+        if stage_height_range is not None
+        else STAGE_HEIGHT_PRESETS[mode].high
+    )
+    max_head_kpa = hydro.rho_sw_kg_m3 * G_M_PER_S2 * h_max / 1000.0
+    verified = not (mode is StageSealMode.GRAVITY_LOOP_SEAL and config.n_stages >= 2)
+
+    snap_dp_kpa: float | None = None
+    snap_req_head_m: float | None = None
+    if stage_vapor_temps_k is not None and config.n_stages >= 2:
+        valid_temps = [
+            float(t)
+            for t in stage_vapor_temps_k
+            if math.isfinite(float(t)) and 275.15 <= float(t) <= 410.15
+        ]
+        if len(valid_temps) >= 2:
+            max_dp_pa = max(
+                max(0.0, p_sat_w(t_i) - p_sat_w(t_ip1))
+                for t_i, t_ip1 in zip(valid_temps, valid_temps[1:], strict=False)
+            )
+            snap_dp_kpa = max_dp_pa / 1000.0
+            snap_req_head_m = max_dp_pa / (hydro.rho_sw_kg_m3 * G_M_PER_S2)
+
+    shortfall = bool(
+        mode is StageSealMode.GRAVITY_LOOP_SEAL
+        and config.n_stages >= 2
+        and snap_req_head_m is not None
+        and snap_req_head_m > h_max
+    )
+
+    if mode is StageSealMode.GRAVITY_LOOP_SEAL and config.n_stages >= 2:
+        if shortfall and snap_dp_kpa is not None and snap_req_head_m is not None:
+            note = (
+                f"Advisory — gravity loop-seal pressure capacity & external U-leg routing are "
+                f"unverified in M5: simultaneous thermal snapshot requires dP = {snap_dp_kpa:.2f} "
+                f"kPa ({snap_req_head_m:.2f} m static brine head), exceeding the assumed "
+                f"single-module height ceiling ({h_max:.2f} m / {max_head_kpa:.2f} kPa)."
+            )
+        elif snap_dp_kpa is not None and snap_req_head_m is not None:
+            note = (
+                f"Advisory — gravity loop-seal pressure capacity & external U-leg routing are "
+                f"unverified in M5: assumed 0.55-0.70 m module envelope caps single-module static "
+                f"head at {max_head_kpa:.2f} kPa; this single snapshot shows dP = "
+                f"{snap_dp_kpa:.2f} kPa ({snap_req_head_m:.2f} m head), which does not establish "
+                "all-day pressure-seal adequacy."
+            )
+        else:
+            note = (
+                f"Advisory — gravity loop-seal pressure capacity & external U-leg routing are "
+                f"unverified in M5: 0.55-0.70 m is an assumed geometric stage envelope "
+                f"(max ~{max_head_kpa:.2f} kPa single-module static head); inter-stage vapor dP "
+                "must be verified separately against transient thermal states."
+            )
+    elif config.n_stages == 1:
+        note = "Single-stage configuration requires no inter-stage vapor/brine hydraulic seal."
+    else:
+        note = (
+            "Mechanical float-orifice inter-stage trap assumed for geometric height screening "
+            "(detailed orifice/float valve sizing deferred to hardware design)."
+        )
+
+    return SealHydraulicsAdvisory(
+        seal_mode=mode,
+        pressure_and_routing_verified=verified,
+        max_single_module_static_head_m=h_max,
+        max_single_module_static_head_kpa=max_head_kpa,
+        snapshot_max_delta_p_kpa=snap_dp_kpa,
+        snapshot_required_static_head_m=snap_req_head_m,
+        snapshot_head_shortfall_flag=shortfall,
+        note=note,
+    )
+
+
 def _envelope_arr(arr: NDArray[np.float64], nominal: float, unit: str) -> UncertainScalar:
     low = min(nominal, float(np.min(arr)))
     high = max(nominal, float(np.max(arr)))
     return UncertainScalar(low=low, nominal=nominal, high=high, unit=unit)
 
 
-def _classify_interval(
-    low: float,
-    high: float,
-    *,
-    strict_positive: bool = False,
-) -> FeasibilityVerdict:
-    if strict_positive:
-        if low > 0.0:
-            return FeasibilityVerdict.PASS
-        if high <= 0.0:
-            return FeasibilityVerdict.FAIL
-        return FeasibilityVerdict.UNDETERMINED
-    if low >= -1.0e-12:
-        return FeasibilityVerdict.PASS
-    if high < -1.0e-12:
-        return FeasibilityVerdict.FAIL
-    return FeasibilityVerdict.UNDETERMINED
-
-
 def evaluate_physical_feasibility(
     config: SimulationConfig,
     hull: SparHullGeometry = REFERENCE_SPAR_HULL,
     assumptions: PackagingAssumptions | None = None,
+    *,
+    stage_vapor_temps_k: Sequence[float] | None = None,
 ) -> PhysicalFeasibilityReport:
     """Evaluate packaging fit, flotation mass balance, and initial hydrostatic stability.
 
-    Evaluates the nominal realization plus all exact ``2^k`` vertices (``16,384``
-    when all 14 independent ``UncertainRange`` inputs have non-zero width) via
-    vectorized NumPy arithmetic. If any decisive assumption is ``None``,
-    returns ``FeasibilityVerdict.UNDETERMINED`` explicitly listing the missing inputs.
+    Combines exact sampled witnesses (nominal + all ``2^k`` vertices, ``16,384`` when
+    all 14 ``UncertainRange`` inputs have ``low < high``) with certified natural interval
+    bounds over the continuous 14-D hyper-rectangle so neither ``PASS`` nor ``FAIL`` is
+    claimed without sound box-wide evidence.
     """
     opts = assumptions if assumptions is not None else PackagingAssumptions()
     hydro = compute_hull_hydrostatics(
@@ -2002,6 +2527,9 @@ def evaluate_physical_feasibility(
 
     stage_height_range = opts.resolved_stage_module_height()
     ballast_density_range = opts.resolved_ballast_density()
+    seal_advisory = _build_seal_advisory(
+        config, hydro, opts, stage_height_range, stage_vapor_temps_k
+    )
 
     decisive_fields: dict[str, UncertainRange | None] = {
         "collar_shell_thickness_m": opts.collar_shell_thickness_m,
@@ -2194,6 +2722,7 @@ def evaluate_physical_feasibility(
                 spar_usable_radius_m=0.5 * ref.areas.spar_usable_diameter_m,
                 blocks=ref.blocks,
             ),
+            seal_advisory=seal_advisory,
             m4_rao_reference_only=True,
             m4_rao_reference_reason=f"DD-09: {reason}; M4 pitch RAO is reference-only.",
             missing_inputs=missing,
@@ -2267,9 +2796,10 @@ def evaluate_physical_feasibility(
     )
     nominal_res = _evaluate_realization(config, hull, hydro, opts, p_nominal)
     vec = _evaluate_corners_vectorized(config, hull, hydro, opts, ranges_14)
+    cert = _evaluate_interval_bounds(config, hull, hydro, opts, ranges_14)
     n_corners = int(vec.fit_margin_m.shape[0])
 
-    # Aggregate envelopes across nominal + all exact 2^k hypercube corners
+    # Aggregate sampled witness envelopes across nominal + all exact 2^k hypercube corners
     dry_env = _envelope_arr(vec.dry_mass_kg, nominal_res.dry_mass_kg, "kg")
     liq_env = _envelope_arr(
         vec.operating_liquid_mass_kg, nominal_res.operating_liquid_mass_kg, "kg"
@@ -2290,7 +2820,7 @@ def evaluate_physical_feasibility(
     )
     spare_h_env = _envelope_arr(vec.spar_spare_height_m, nominal_res.spar_spare_height_m, "m")
 
-    # 1. Fit Check Verdict
+    # 1. Fit Check Verdict — sound certified interval rules (no false PASS or false FAIL)
     fit_margin_env = _envelope_arr(vec.fit_margin_m, nominal_res.fit_margin_m, "m")
     idx_worst_fit = int(np.argmin(vec.fit_margin_m))
     if float(vec.fit_margin_m[idx_worst_fit]) < nominal_res.fit_margin_m:
@@ -2299,18 +2829,49 @@ def evaluate_physical_feasibility(
         )
     else:
         worst_fit = nominal_res
-    fit_verdict = _classify_interval(fit_margin_env.low, fit_margin_env.high, strict_positive=False)
-    if fit_verdict is FeasibilityVerdict.PASS:
+
+    fit_cert_pass = (
+        cert.c_collar_radial_m.lo >= -1.0e-12
+        and cert.c_collar_axial_m.lo >= -1.0e-12
+        and cert.c_spar_spare_m.lo >= -1.0e-12
+    )
+    fit_cert_fail = (
+        cert.c_collar_radial_m.hi < -1.0e-12
+        or cert.c_collar_axial_m.hi < -1.0e-12
+        or cert.c_spar_spare_m.hi < -1.0e-12
+    )
+    if fit_margin_env.low >= -1.0e-12 and fit_cert_pass:
+        fit_verdict = FeasibilityVerdict.PASS
         fit_reason_str = nominal_res.fit_reason
-    elif worst_fit.fit_limiting != nominal_res.fit_limiting:
-        fit_reason_str = (
-            f"Worst corner ({worst_fit.fit_margin_m:+.3f} m): {worst_fit.fit_reason} "
-            f"· Nominal min margin ({nominal_res.fit_margin_m:+.3f} m, "
-            f"{nominal_res.fit_limiting}); "
-            f"nominal spar spare = {nominal_res.spar_spare_height_m:+.3f} m"
-        )
+    elif fit_cert_fail:
+        fit_verdict = FeasibilityVerdict.FAIL
+        if worst_fit.fit_limiting != nominal_res.fit_limiting:
+            fit_reason_str = (
+                f"Worst corner ({worst_fit.fit_margin_m:+.3f} m): {worst_fit.fit_reason} "
+                f"· Nominal min margin ({nominal_res.fit_margin_m:+.3f} m, "
+                f"{nominal_res.fit_limiting}); "
+                f"nominal spar spare = {nominal_res.spar_spare_height_m:+.3f} m"
+            )
+        else:
+            fit_reason_str = worst_fit.fit_reason
     else:
-        fit_reason_str = worst_fit.fit_reason
+        fit_verdict = FeasibilityVerdict.UNDETERMINED
+        if fit_margin_env.high < -1.0e-12:
+            fit_reason_str = (
+                "No sampled corner satisfied all geometric fit limits simultaneously, "
+                "but every individual constraint remains feasible somewhere in the uncertainty "
+                "box (opposing constraint trade-off leaves interior feasibility unexcluded). "
+                f"Worst corner ({worst_fit.fit_margin_m:+.3f} m): {worst_fit.fit_reason}"
+            )
+        elif worst_fit.fit_limiting != nominal_res.fit_limiting:
+            fit_reason_str = (
+                f"Worst corner ({worst_fit.fit_margin_m:+.3f} m): {worst_fit.fit_reason} "
+                f"· Nominal min margin ({nominal_res.fit_margin_m:+.3f} m, "
+                f"{nominal_res.fit_limiting}); "
+                f"nominal spar spare = {nominal_res.spar_spare_height_m:+.3f} m"
+            )
+        else:
+            fit_reason_str = worst_fit.fit_reason
     fit_check = CheckVerdict(
         name="Geometric Fit",
         verdict=fit_verdict,
@@ -2319,7 +2880,7 @@ def evaluate_physical_feasibility(
         reason=fit_reason_str,
     )
 
-    # 2. Flotation & Ballast Balance Check Verdict
+    # 2. Flotation & Ballast Balance Check Verdict — sound certified interval rules
     mass_margin_env = _envelope_arr(vec.mass_margin_kg, nominal_res.mass_margin_kg, "kg")
     idx_worst_mass = int(np.argmin(vec.mass_margin_kg))
     if float(vec.mass_margin_kg[idx_worst_mass]) < nominal_res.mass_margin_kg:
@@ -2329,22 +2890,37 @@ def evaluate_physical_feasibility(
     else:
         worst_mass = nominal_res
     all_balanced = nominal_res.mass_balanced and bool(np.all(vec.mass_balanced))
-    any_balanced = nominal_res.mass_balanced or bool(np.any(vec.mass_balanced))
-    if all_balanced:
+    mass_cert_pass = (
+        cert.c_overweight_kg.lo >= -1.0e-12
+        and cert.c_avail_bay_m.lo >= -1.0e-12
+        and cert.c_ballast_cap_kg.lo >= -1.0e-12
+    )
+    mass_cert_fail = (
+        cert.c_overweight_kg.hi < -1.0e-12
+        or cert.c_avail_bay_m.hi < -1.0e-12
+        or cert.c_ballast_cap_kg.hi < -1.0e-12
+    )
+    if all_balanced and mass_cert_pass:
         mass_verdict = FeasibilityVerdict.PASS
-    elif not any_balanced:
+        mass_reason_str = nominal_res.mass_reason
+    elif mass_cert_fail:
         mass_verdict = FeasibilityVerdict.FAIL
+        if worst_mass.mass_limiting != nominal_res.mass_limiting:
+            mass_reason_str = (
+                f"Worst corner ({worst_mass.mass_margin_kg:+.1f} kg): {worst_mass.mass_reason} "
+                f"· Nominal ({nominal_res.mass_margin_kg:+.1f} kg): {nominal_res.mass_reason}"
+            )
+        else:
+            mass_reason_str = worst_mass.mass_reason
     else:
         mass_verdict = FeasibilityVerdict.UNDETERMINED
-    if mass_verdict is FeasibilityVerdict.PASS:
-        mass_reason_str = nominal_res.mass_reason
-    elif worst_mass.mass_limiting != nominal_res.mass_limiting:
-        mass_reason_str = (
-            f"Worst corner ({worst_mass.mass_margin_kg:+.1f} kg): {worst_mass.mass_reason} "
-            f"· Nominal ({nominal_res.mass_margin_kg:+.1f} kg): {nominal_res.mass_reason}"
-        )
-    else:
-        mass_reason_str = worst_mass.mass_reason
+        if worst_mass.mass_limiting != nominal_res.mass_limiting:
+            mass_reason_str = (
+                f"Worst corner ({worst_mass.mass_margin_kg:+.1f} kg): {worst_mass.mass_reason} "
+                f"· Nominal ({nominal_res.mass_margin_kg:+.1f} kg): {nominal_res.mass_reason}"
+            )
+        else:
+            mass_reason_str = worst_mass.mass_reason
     mass_check = CheckVerdict(
         name="Flotation & Ballast Balance",
         verdict=mass_verdict,
@@ -2363,8 +2939,11 @@ def evaluate_physical_feasibility(
 
     all_hydro_valid = nominal_res.hydro_valid and bool(np.all(vec.hydro_valid))
     any_hydro_valid = nominal_res.hydro_valid or bool(np.any(vec.hydro_valid))
+    hydro_certified_impossible = (
+        fit_verdict is FeasibilityVerdict.FAIL or mass_verdict is FeasibilityVerdict.FAIL
+    )
 
-    if not any_hydro_valid:
+    if hydro_certified_impossible:
         stability_verdict = FeasibilityVerdict.NOT_APPLICABLE
         z_g_env = None
         gm_uncorr_env = None
@@ -2377,8 +2956,20 @@ def evaluate_physical_feasibility(
         )
         stab_reason = (
             "Balanced-draft GM withheld because watertight hull containment or flotation/ballast "
-            "balance fails across all uncertainty corners; never evaluates bare-hull stability on "
-            "an unbalanced or protruding layout."
+            "balance is certified infeasible across the uncertainty box; never evaluates bare-hull "
+            "stability on an unbalanced or protruding layout."
+        )
+    elif not any_hydro_valid:
+        # Zero valid sampled corners, yet certified bounds do NOT exclude an interior loading
+        stability_verdict = FeasibilityVerdict.UNDETERMINED
+        z_g_env = None
+        gm_uncorr_env = None
+        gm_fsc_env = None
+        gm_eff_env = None
+        stab_limiting = worst_fit.fit_limiting
+        stab_reason = (
+            "No contained, balanced corner sample found (GM withheld on invalid samples), and "
+            "certified interval bounds do not exclude an interior balanced loading."
         )
     else:
         zg_valid = vec.z_g_m[vec.hydro_valid]
@@ -2426,27 +3017,33 @@ def evaluate_physical_feasibility(
             gm_fsc_env = None
             gm_eff_env = None
 
-        if all_hydro_valid and gm_eff_env is not None:
-            stability_verdict = _classify_interval(
-                gm_eff_env.low, gm_eff_env.high, strict_positive=True
-            )
-            if stability_verdict is FeasibilityVerdict.PASS:
+        if (
+            fit_verdict is FeasibilityVerdict.PASS
+            and mass_verdict is FeasibilityVerdict.PASS
+            and all_hydro_valid
+            and gm_eff_env is not None
+        ):
+            if gm_eff_env.low > 0.0 and cert.c_gm_eff_m.lo > 0.0:
+                stability_verdict = FeasibilityVerdict.PASS
                 stab_reason = (
                     f"Positive free-surface-corrected GM_eff={gm_eff_env.nominal:+.3f} m "
-                    f"[{gm_eff_env.low:+.3f}, {gm_eff_env.high:+.3f}] m indicates a restoring "
-                    "tendency near upright (large-angle righting & storm survival deferred "
-                    "per DD-09)."
+                    f"[{gm_eff_env.low:+.3f}, {gm_eff_env.high:+.3f}] m (certified lower bound "
+                    f"{cert.c_gm_eff_m.lo:+.3f} m > 0) indicates a restoring tendency near upright "
+                    "(large-angle righting & storm survival deferred per DD-09)."
                 )
-            elif stability_verdict is FeasibilityVerdict.FAIL:
+            elif gm_eff_env.high <= 0.0 and cert.c_gm_eff_m.hi <= 0.0:
+                stability_verdict = FeasibilityVerdict.FAIL
                 stab_reason = (
                     f"Non-positive GM_eff={gm_eff_env.nominal:+.3f} m "
                     f"[{gm_eff_env.low:+.3f}, {gm_eff_env.high:+.3f}] m: buoy is initially "
                     "unstable near upright."
                 )
             else:
+                stability_verdict = FeasibilityVerdict.UNDETERMINED
                 stab_reason = (
-                    f"GM_eff spans zero [{gm_eff_env.low:+.3f}, {gm_eff_env.high:+.3f}] m "
-                    f"across {n_corners:,} uncertainty corners."
+                    f"GM_eff spans or approaches zero (sampled "
+                    f"[{gm_eff_env.low:+.3f}, {gm_eff_env.high:+.3f}] m; certified enclosure "
+                    f"[{cert.c_gm_eff_m.lo:+.3f}, {cert.c_gm_eff_m.hi:+.3f}] m)."
                 )
             stab_limiting = "Free-surface-corrected initial metacentric height (GM_eff)"
         else:
@@ -2629,6 +3226,7 @@ def evaluate_physical_feasibility(
             spar_usable_radius_m=0.5 * nominal_res.areas.spar_usable_diameter_m,
             blocks=nominal_res.blocks,
         ),
+        seal_advisory=seal_advisory,
         m4_rao_reference_only=m4_rao_ref_only,
         m4_rao_reference_reason=m4_rao_reason,
         missing_inputs=(),
@@ -2749,6 +3347,7 @@ __all__ = [
     "RHO_PIR_INSULATION_KG_M3",
     "RHO_SYNTACTIC_FOAM_KG_M3",
     "M4_REFERENCE_Z_G_M",
+    "M4_REFERENCE_I55_KG_M2",
     "FeasibilityVerdict",
     "StageSealMode",
     "BallastMaterial",
@@ -2760,6 +3359,7 @@ __all__ = [
     "REFERENCE_SPAR_HULL",
     "HullHydrostatics",
     "compute_hull_hydrostatics",
+    "compute_m4_reference_dry_i55_kg_m2",
     "M4HydrostaticFixture",
     "evaluate_m4_hydrostatic_fixture",
     "PackagingAssumptions",
@@ -2770,6 +3370,7 @@ __all__ = [
     "AreaComparison",
     "MassBudgetSummary",
     "StabilitySummary",
+    "SealHydraulicsAdvisory",
     "PhysicalFeasibilityReport",
     "UncertaintySensitivityEntry",
     "evaluate_physical_feasibility",

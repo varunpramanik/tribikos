@@ -71,6 +71,7 @@ from tribikos.physics.feasibility import (
     PhysicalFeasibilityReport,
     ScaleSectionBlock,
     ScaleSectionGeometry,
+    SealHydraulicsAdvisory,
     SparHullGeometry,
     StabilitySummary,
     StageSealMode,
@@ -192,6 +193,7 @@ class FeasibilityRequest(BaseModel):
 
     config: SimulationConfig = Field(default_factory=SimulationConfig)
     options: FeasibilityOptions = Field(default_factory=FeasibilityOptions)
+    stage_vapor_temps_k: list[FiniteFloat] | None = None
 
 
 class UncertainScalarModel(BaseModel):
@@ -373,6 +375,21 @@ class ScaleSectionGeometryModel(BaseModel):
     blocks: list[ScaleSectionBlockModel]
 
 
+class SealHydraulicsAdvisoryModel(BaseModel):
+    """Inter-stage seal hydraulic head & U-leg routing advisory."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    seal_mode: StageSealMode
+    pressure_and_routing_verified: bool
+    max_single_module_static_head_m: FiniteFloat
+    max_single_module_static_head_kpa: FiniteFloat
+    snapshot_max_delta_p_kpa: FiniteFloat | None
+    snapshot_required_static_head_m: FiniteFloat | None
+    snapshot_head_shortfall_flag: bool
+    note: str
+
+
 class UncertaintySensitivityModel(BaseModel):
     """One-at-a-time sensitivity of spare height and GM_eff to an uncertain assumption."""
 
@@ -414,6 +431,7 @@ class PhysicalFeasibilityResponse(BaseModel):
     mass_budget: MassBudgetSummaryModel
     stability: StabilitySummaryModel
     section_geometry: ScaleSectionGeometryModel
+    seal_advisory: SealHydraulicsAdvisoryModel
     m4_rao_reference_only: bool
     m4_rao_reference_reason: str
     missing_inputs: list[str]
@@ -664,6 +682,21 @@ def _to_section_geometry_model(geom: ScaleSectionGeometry) -> ScaleSectionGeomet
     )
 
 
+def _to_seal_advisory_model(
+    advisory: SealHydraulicsAdvisory,
+) -> SealHydraulicsAdvisoryModel:
+    return SealHydraulicsAdvisoryModel(
+        seal_mode=advisory.seal_mode,
+        pressure_and_routing_verified=advisory.pressure_and_routing_verified,
+        max_single_module_static_head_m=advisory.max_single_module_static_head_m,
+        max_single_module_static_head_kpa=advisory.max_single_module_static_head_kpa,
+        snapshot_max_delta_p_kpa=advisory.snapshot_max_delta_p_kpa,
+        snapshot_required_static_head_m=advisory.snapshot_required_static_head_m,
+        snapshot_head_shortfall_flag=advisory.snapshot_head_shortfall_flag,
+        note=advisory.note,
+    )
+
+
 def _to_sensitivity_model(
     entry: UncertaintySensitivityEntry,
 ) -> UncertaintySensitivityModel:
@@ -719,6 +752,7 @@ def _serialize_feasibility_report(
         ),
         stability=_to_stability_model(report.stability),
         section_geometry=_to_section_geometry_model(report.section_geometry),
+        seal_advisory=_to_seal_advisory_model(report.seal_advisory),
         m4_rao_reference_only=report.m4_rao_reference_only,
         m4_rao_reference_reason=report.m4_rao_reference_reason,
         missing_inputs=list(report.missing_inputs),
@@ -730,11 +764,17 @@ def _serialize_feasibility_report(
 def _evaluate_feasibility_response(
     config: SimulationConfig,
     options: FeasibilityOptions,
+    *,
+    stage_vapor_temps_k: list[float] | None = None,
 ) -> PhysicalFeasibilityResponse:
     """Evaluate Milestone 5 physical feasibility and top-5 sensitivity ranking."""
     t0 = time.perf_counter()
     assumptions = _build_packaging_assumptions(options)
-    report = evaluate_physical_feasibility(config, assumptions=assumptions)
+    report = evaluate_physical_feasibility(
+        config,
+        assumptions=assumptions,
+        stage_vapor_temps_k=stage_vapor_temps_k,
+    )
     if options.uncertainty_mode == "interval_box" and not report.missing_inputs:
         sens = compute_uncertainty_sensitivity(config, assumptions=assumptions)[:5]
         top_unc = [_to_sensitivity_model(entry) for entry in sens]
@@ -1631,8 +1671,21 @@ def _run_simulate_sync(
         rom_revision=rom_revision,
         mojo_exergy_loss_1=mojo_xi_loss,
     )
+    waterfall = base_resp.stage_waterfall
+    snapshot_vapor_temps: list[float] | None = (
+        [st.t_v_k_peak for st in waterfall.stages]
+        if (
+            base_resp.run_completed
+            and not waterfall.is_partial
+            and base_resp.kpis.solver_status_code == int(SolverStatusCode.OK)
+            and len(waterfall.stages) >= 2
+        )
+        else None
+    )
     physical_feasibility = _evaluate_feasibility_response(
-        req.config, req.feasibility_options
+        req.config,
+        req.feasibility_options,
+        stage_vapor_temps_k=snapshot_vapor_temps,
     )
     return SimulateResponseWithFeasibility(
         **base_resp.model_dump(),
@@ -1892,7 +1945,10 @@ def create_app(*, web_dist_dir: Path | None = None) -> FastAPI:
         # so packaging/ballast edits never block or mutate an active 24-hr thermal solve.
         try:
             return await run_in_threadpool(
-                _evaluate_feasibility_response, req.config, req.options
+                _evaluate_feasibility_response,
+                req.config,
+                req.options,
+                stage_vapor_temps_k=req.stage_vapor_temps_k,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1968,6 +2024,7 @@ __all__ = [
     "StabilitySummaryModel",
     "ScaleSectionBlockModel",
     "ScaleSectionGeometryModel",
+    "SealHydraulicsAdvisoryModel",
     "UncertaintySensitivityModel",
     "PhysicalFeasibilityResponse",
     "SimulateRequestWithFeasibility",

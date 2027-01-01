@@ -25,13 +25,17 @@ import {
   type FeasibilityOptions,
   type HealthResponse,
   type HydrodynamicROM,
-  type PhysicalFeasibilityResponse,
   type PresetItem,
   type SimulateResponse,
   type SimulationConfig,
   type SweepResponse,
 } from "./types/api";
 import type { ImportedBuoyAngles } from "./utils/explainerMath";
+import {
+  buildFeasibilityInputKey,
+  resolveFeasibilityViewState,
+  type EvaluatedFeasibilityRecord,
+} from "./utils/feasibilityState";
 import { configMatchesPreset } from "./utils/format";
 
 const DEFAULT_FALLBACK_CONFIG: SimulationConfig = {
@@ -118,13 +122,15 @@ export default function App() {
   const [isSlowSolve, setIsSlowSolve] = useState(false);
   const [apiError, setApiError] = useState<{ status: number; detail: string } | null>(null);
 
-  // Milestone 5 standalone physical feasibility state (never re-runs 24-hr thermal ODE)
+  // Milestone 5 standalone physical feasibility state (keyed to exact (config, options); never re-runs 24-hr thermal ODE)
   const [feasibilityOptions, setFeasibilityOptions] = useState<FeasibilityOptions>(
     DEFAULT_FEASIBILITY_OPTIONS,
   );
-  const [liveFeasibility, setLiveFeasibility] = useState<PhysicalFeasibilityResponse | null>(null);
+  const [evaluatedFeasibility, setEvaluatedFeasibility] =
+    useState<EvaluatedFeasibilityRecord | null>(null);
   const [feasibilityBusy, setFeasibilityBusy] = useState(false);
   const [feasibilityError, setFeasibilityError] = useState<string | null>(null);
+  const [feasRetryNonce, setFeasRetryNonce] = useState(0);
   const [zone3View, setZone3View] = useState<Zone3ViewMode>("split");
 
   // Benchmark Both state
@@ -152,8 +158,12 @@ export default function App() {
   const simReqIdRef = useRef(0);
   const feasAbortRef = useRef<AbortController | null>(null);
   const feasReqIdRef = useRef(0);
+  const configRef = useRef<SimulationConfig>(config);
+  configRef.current = config;
   const feasOptionsRef = useRef<FeasibilityOptions>(feasibilityOptions);
   feasOptionsRef.current = feasibilityOptions;
+  const simulationRef = useRef<SimulateResponse | null>(simulation);
+  simulationRef.current = simulation;
   const sweepAbortRef = useRef<AbortController | null>(null);
   const sweepReqIdRef = useRef(0);
   const benchAbortRef = useRef<AbortController | null>(null);
@@ -221,6 +231,9 @@ export default function App() {
       simAbortRef.current = controller;
       const reqId = ++simReqIdRef.current;
       const startFeasReqId = feasReqIdRef.current;
+      const simConfigUsed = config;
+      const simFeasOptionsUsed = feasOptionsRef.current;
+      const simInputKey = buildFeasibilityInputKey(simConfigUsed, simFeasOptionsUsed);
 
       setIsLoading(true);
       setIsSlowSolve(false);
@@ -231,7 +244,7 @@ export default function App() {
       }, 500);
 
       void postSimulate(
-        { config, engine, feasibility_options: feasOptionsRef.current },
+        { config: simConfigUsed, engine, feasibility_options: simFeasOptionsUsed },
         controller.signal,
       )
         .then((res) => {
@@ -239,9 +252,17 @@ export default function App() {
           window.clearTimeout(slowTimer);
           setSimulation(res);
           setActiveRom(res.optics_wave.active_rom_summary);
-          if (feasReqIdRef.current === startFeasReqId) {
-            setLiveFeasibility(res.physical_feasibility);
+          const currentActiveKey = buildFeasibilityInputKey(
+            configRef.current,
+            feasOptionsRef.current,
+          );
+          if (feasReqIdRef.current === startFeasReqId && simInputKey === currentActiveKey) {
+            setEvaluatedFeasibility({
+              inputKey: simInputKey,
+              response: res.physical_feasibility,
+            });
             setFeasibilityError(null);
+            setFeasibilityBusy(false);
           }
           setApiError(null);
           setIsLoading(false);
@@ -268,23 +289,45 @@ export default function App() {
     };
   }, [config, engine, romRevision, initialized]);
 
-  // 2b. Lightweight 60 ms debounced standalone /api/feasibility (< 5 ms) on config or feasibilityOptions change
+  // 2b. Lightweight 60 ms debounced standalone /api/feasibility (< 5 ms) on config, feasibilityOptions, or retry
   useEffect(() => {
     if (!initialized) return;
 
     // Synchronously invalidate any in-flight /api/simulate feasibility sync before the 60 ms debounce timer
     feasAbortRef.current?.abort();
     const reqId = ++feasReqIdRef.current;
+    const reqConfig = config;
+    const reqOptions = feasibilityOptions;
+    const reqInputKey = buildFeasibilityInputKey(reqConfig, reqOptions);
+
+    setFeasibilityBusy(true);
+    setFeasibilityError(null);
 
     const timer = window.setTimeout(() => {
       const controller = new AbortController();
       feasAbortRef.current = controller;
 
-      setFeasibilityBusy(true);
-      void postFeasibility({ config, options: feasibilityOptions }, controller.signal)
+      const curSim = simulationRef.current;
+      const matchingSnapshotTemps =
+        curSim !== null &&
+        curSim.run_completed &&
+        curSim.kpis.solver_status_code === 0 &&
+        curSim.stage_waterfall.stages.length >= 2 &&
+        JSON.stringify(curSim.config) === JSON.stringify(reqConfig)
+          ? curSim.stage_waterfall.stages.map((s) => s.t_v_k_peak)
+          : undefined;
+
+      void postFeasibility(
+        {
+          config: reqConfig,
+          options: reqOptions,
+          ...(matchingSnapshotTemps ? { stage_vapor_temps_k: matchingSnapshotTemps } : {}),
+        },
+        controller.signal,
+      )
         .then((res) => {
           if (feasReqIdRef.current !== reqId) return;
-          setLiveFeasibility(res);
+          setEvaluatedFeasibility({ inputKey: reqInputKey, response: res });
           setFeasibilityError(null);
           setFeasibilityBusy(false);
         })
@@ -304,7 +347,7 @@ export default function App() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [config, feasibilityOptions, initialized]);
+  }, [config, feasibilityOptions, initialized, feasRetryNonce]);
 
   // Cancel any in-flight benchmark and invalidate speedup badge on config/ROM/engine change or unmount
   useEffect(() => {
@@ -527,6 +570,10 @@ export default function App() {
     setFeasibilityOptions(DEFAULT_FEASIBILITY_OPTIONS);
   }, []);
 
+  const handleRetryFeasibility = useCallback(() => {
+    setFeasRetryNonce((n) => n + 1);
+  }, []);
+
   const handleSelectPreset = useCallback((preset: PresetItem) => {
     setConfig(preset.config);
   }, []);
@@ -554,7 +601,17 @@ export default function App() {
     [simulation],
   );
 
-  const effectiveFeasibility = liveFeasibility ?? simulation?.physical_feasibility ?? null;
+  // Strictly key M5 feasibility display to active (config, feasibilityOptions) — never fall back to stale SimulateResponse
+  const feasibilityView = useMemo(
+    () =>
+      resolveFeasibilityViewState(
+        evaluatedFeasibility,
+        config,
+        feasibilityOptions,
+        feasibilityBusy || !initialized,
+      ),
+    [evaluatedFeasibility, config, feasibilityOptions, feasibilityBusy, initialized],
+  );
 
   const mainGridClass =
     zone3View === "thermal"
@@ -584,7 +641,8 @@ export default function App() {
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
         simulation={simulation}
-        feasibility={effectiveFeasibility}
+        feasibility={feasibilityView.currentFeasibility}
+        feasibilityStatus={feasibilityView.headerStatus}
         isLoading={isLoading}
         isSlowSolve={isSlowSolve}
         isBenchmarking={isBenchmarking}
@@ -615,14 +673,20 @@ export default function App() {
               onOpenExplainer={() => setExplainerOpen(true)}
               zone3View={zone3View}
               onZone3ViewChange={setZone3View}
-              m4RaoReferenceOnly={effectiveFeasibility?.m4_rao_reference_only ?? false}
-              m4RaoReferenceReason={effectiveFeasibility?.m4_rao_reference_reason ?? ""}
+              m4RaoReferenceOnly={
+                feasibilityView.currentFeasibility?.m4_rao_reference_only ?? false
+              }
+              m4RaoReferenceReason={
+                feasibilityView.currentFeasibility?.m4_rao_reference_reason ?? ""
+              }
             />
           )}
 
           {(zone3View === "packaging" || zone3View === "split") && (
             <PhysicalFeasibilityPanel
-              feasibility={effectiveFeasibility}
+              feasibility={feasibilityView.currentFeasibility}
+              stalePreviewFeasibility={feasibilityView.stalePreviewFeasibility}
+              headerStatus={feasibilityView.headerStatus}
               options={feasibilityOptions}
               busy={feasibilityBusy}
               error={feasibilityError}
@@ -630,6 +694,7 @@ export default function App() {
               onZone3ViewChange={setZone3View}
               onPatchOptions={handlePatchFeasibilityOptions}
               onResetOptions={handleResetFeasibilityOptions}
+              onRetry={handleRetryFeasibility}
             />
           )}
 

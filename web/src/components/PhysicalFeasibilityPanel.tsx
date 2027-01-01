@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Anchor,
@@ -26,6 +26,7 @@ import {
   type UncertaintyMode,
   type UnknownInputKey,
 } from "../types/api";
+import type { FeasibilityHeaderStatus } from "../utils/feasibilityState";
 import { formatFixed, formatMs, formatSigned } from "../utils/format";
 import { SliderField } from "./SliderField";
 
@@ -33,6 +34,8 @@ export type Zone3ViewMode = "thermal" | "packaging" | "split";
 
 interface PhysicalFeasibilityPanelProps {
   feasibility: PhysicalFeasibilityResponse | null;
+  stalePreviewFeasibility: PhysicalFeasibilityResponse | null;
+  headerStatus: FeasibilityHeaderStatus;
   options: FeasibilityOptions;
   busy: boolean;
   error: string | null;
@@ -40,6 +43,7 @@ interface PhysicalFeasibilityPanelProps {
   onZone3ViewChange: (mode: Zone3ViewMode) => void;
   onPatchOptions: (patch: Partial<FeasibilityOptions>) => void;
   onResetOptions: () => void;
+  onRetry: () => void;
 }
 
 function verdictPillClass(verdict: FeasibilityVerdict): string {
@@ -190,6 +194,8 @@ const BALLAST_OPTIONS: Array<{ id: BallastMaterial; label: string }> = [
 
 export function PhysicalFeasibilityPanel({
   feasibility,
+  stalePreviewFeasibility,
+  headerStatus,
   options,
   busy,
   error,
@@ -197,13 +203,19 @@ export function PhysicalFeasibilityPanel({
   onZone3ViewChange,
   onPatchOptions,
   onResetOptions,
+  onRetry,
 }: PhysicalFeasibilityPanelProps) {
   const [ledgerOpen, setLedgerOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(true);
 
   const mode = options.uncertainty_mode;
-  const sec = feasibility?.section_geometry;
-  const hull = feasibility?.hull;
+  const isStalePreview = feasibility === null && stalePreviewFeasibility !== null;
+  const svgSource = feasibility ?? stalePreviewFeasibility;
+  const sec = svgSource?.section_geometry;
+  const hull = svgSource?.hull;
+  const svgAreas = svgSource?.areas;
+  const svgStability = svgSource?.stability;
+
   const areas = feasibility?.areas;
   const stability = feasibility?.stability;
   const massBudget = feasibility?.mass_budget;
@@ -272,7 +284,7 @@ export function PhysicalFeasibilityPanel({
   }
 
   const hydroMarkers: HydroMarker[] = [];
-  if (sec && stability) {
+  if (sec && svgStability) {
     hydroMarkers.push({
       id: "M",
       yExact: -sec.z_m_m * U,
@@ -296,7 +308,7 @@ export function PhysicalFeasibilityPanel({
       radius: 3.5 * kScale,
     });
     if (sec.z_g_m !== null) {
-      const gmPos = Boolean(stability.gm_effective_m && stability.gm_effective_m.nominal > 0);
+      const gmPos = Boolean(svgStability.gm_effective_m && svgStability.gm_effective_m.nominal > 0);
       hydroMarkers.push({
         id: "G",
         yExact: -sec.z_g_m * U,
@@ -376,7 +388,7 @@ export function PhysicalFeasibilityPanel({
     });
   }
 
-  function renderVerdictCard(check: CheckVerdict, extraNote?: string) {
+  function renderVerdictCard(check: CheckVerdict, extraNote?: string, advisoryNode?: ReactNode) {
     const isWithheldStability =
       check.verdict === "NOT_APPLICABLE" && check.name.toLowerCase().includes("stability");
     return (
@@ -404,6 +416,7 @@ export function PhysicalFeasibilityPanel({
           <span className="font-mono-num text-slate-200">{check.limiting_component}</span>
         </div>
         <p className="text-[10px] text-slate-400 leading-snug">{check.reason}</p>
+        {advisoryNode}
         {extraNote && (
           <p className="text-[9.5px] text-sky-300/90 leading-snug border-t border-slate-800/70 pt-1">
             {extraNote}
@@ -429,33 +442,50 @@ export function PhysicalFeasibilityPanel({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {busy && <Loader2 className="h-3 w-3 animate-spin text-cyan-300" aria-hidden="true" />}
+            {(busy || headerStatus === "PENDING") && (
+              <Loader2 className="h-3 w-3 animate-spin text-cyan-300" aria-hidden="true" />
+            )}
             {feasibility && (
               <span
                 className="font-mono-num text-[10px] text-slate-400"
-                title={`Evaluated ${feasibility.corner_count.toLocaleString()} uncertainty corner(s) in ${formatMs(feasibility.solve_time_ms)}`}
+                title={`Evaluated certified interval bounds + ${feasibility.corner_count.toLocaleString()} corner witness(es) in ${formatMs(feasibility.solve_time_ms)}`}
               >
                 {formatMs(feasibility.solve_time_ms)}
               </span>
             )}
-            <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-bold ${
-                feasibility
-                  ? verdictPillClass(feasibility.overall_verdict)
-                  : "border-slate-700 bg-slate-900 text-slate-400"
-              }`}
-            >
-              {feasibility?.overall_verdict === "PASS" && (
-                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-              )}
-              {feasibility?.overall_verdict === "FAIL" && (
+            {feasibility !== null ? (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-bold ${verdictPillClass(
+                  feasibility.overall_verdict,
+                )}`}
+              >
+                {feasibility.overall_verdict === "PASS" && (
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                )}
+                {feasibility.overall_verdict === "FAIL" && (
+                  <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+                )}
+                {feasibility.overall_verdict === "UNDETERMINED" && (
+                  <HelpCircle className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{feasibility.overall_verdict}</span>
+              </span>
+            ) : headerStatus === "PENDING" ? (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 rounded-full border border-cyan-500/45 bg-cyan-950/60 px-2 py-0.5 font-mono-num text-[10px] font-bold text-cyan-200"
+              >
+                <span>Updating…</span>
+              </span>
+            ) : (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/60 bg-rose-950/75 px-2 py-0.5 font-mono-num text-[10px] font-bold text-rose-200"
+              >
                 <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-              )}
-              {feasibility?.overall_verdict === "UNDETERMINED" && (
-                <HelpCircle className="h-3 w-3" aria-hidden="true" />
-              )}
-              <span>{feasibility ? feasibility.overall_verdict : "LOADING"}</span>
-            </span>
+                <span>UNAVAILABLE</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -492,13 +522,54 @@ export function PhysicalFeasibilityPanel({
       {error && (
         <div
           role="alert"
-          className="shrink-0 rounded-md border border-rose-500/60 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-100"
+          className="shrink-0 flex items-center justify-between gap-2 rounded-md border border-rose-500/60 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-100"
         >
-          Feasibility screening error: {error}
+          <span className="min-w-0">Feasibility screening error: {error}</span>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="shrink-0 inline-flex items-center gap-1 rounded border border-rose-300/60 bg-rose-900/70 px-2 py-0.5 text-[10.5px] font-semibold text-rose-50 hover:bg-rose-800/80"
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            Retry
+          </button>
         </div>
       )}
 
-      {feasibility && (
+      {feasibility === null && !error && (
+        <div
+          role="status"
+          className={`shrink-0 rounded-lg border px-2.5 py-2 text-[11px] leading-snug ${
+            headerStatus === "PENDING"
+              ? "border-cyan-500/45 bg-cyan-950/35 text-cyan-100"
+              : "border-rose-500/55 bg-rose-950/45 text-rose-100"
+          }`}
+        >
+          {headerStatus === "PENDING" ? (
+            <div className="flex items-center gap-1.5">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" aria-hidden="true" />
+              <span>
+                Updating M5 packaging &amp; hydrostatic stability for current inputs (prior verdict
+                suppressed)…
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <span>M5 verdicts unavailable for current inputs (prior verdict suppressed).</span>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="shrink-0 inline-flex items-center gap-1 rounded border border-rose-300/60 bg-rose-900/70 px-2 py-0.5 text-[10.5px] font-semibold text-rose-50 hover:bg-rose-800/80"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {feasibility !== null && (
         <>
           {/* First Failing / Limiting Constraint Highlight */}
           {(feasibility.first_failing_constraint ||
@@ -552,53 +623,111 @@ export function PhysicalFeasibilityPanel({
             </div>
           )}
 
-          {/* 3 Separate Verdict Cards: Fit | Mass & Waterline | Stability (GM) */}
+          {/* 3 Separate Verdict Cards: Fit (+ Seal Hydraulics Advisory) | Mass & Waterline | Stability (GM) */}
           <div className="shrink-0 grid grid-cols-1 gap-1.5">
-            {renderVerdictCard(feasibility.fit_check)}
+            {renderVerdictCard(
+              feasibility.fit_check,
+              undefined,
+              !feasibility.seal_advisory.pressure_and_routing_verified ? (
+                <div
+                  role="status"
+                  className={`mt-1.5 rounded border px-2 py-1.5 text-[10px] leading-snug space-y-0.5 ${
+                    feasibility.seal_advisory.snapshot_head_shortfall_flag
+                      ? "border-rose-500/60 bg-rose-950/55 text-rose-100"
+                      : "border-amber-500/50 bg-amber-950/45 text-amber-100"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                    {feasibility.seal_advisory.snapshot_head_shortfall_flag ? (
+                      <>
+                        <ShieldAlert
+                          className="h-3 w-3 shrink-0 text-rose-300"
+                          aria-hidden="true"
+                        />
+                        <span>Snapshot Seal Head Shortfall</span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle
+                          className="h-3 w-3 shrink-0 text-amber-300"
+                          aria-hidden="true"
+                        />
+                        <span>Seal ΔP &amp; Routing Unverified</span>
+                      </>
+                    )}
+                    {feasibility.seal_advisory.snapshot_max_delta_p_kpa !== null &&
+                      feasibility.seal_advisory.snapshot_required_static_head_m !== null && (
+                        <span className="font-mono-num text-[9.5px] opacity-90">
+                          (ΔP={feasibility.seal_advisory.snapshot_max_delta_p_kpa.toFixed(2)} kPa →
+                          Δh={feasibility.seal_advisory.snapshot_required_static_head_m.toFixed(2)}m
+                          vs {feasibility.seal_advisory.max_single_module_static_head_m.toFixed(2)}m
+                          module)
+                        </span>
+                      )}
+                  </div>
+                  <p className="opacity-90">{feasibility.seal_advisory.note}</p>
+                </div>
+              ) : undefined,
+            )}
             {renderVerdictCard(feasibility.mass_balance_check)}
             {renderVerdictCard(
               feasibility.stability_check,
               "Positive GM only indicates a small-angle restoring tendency near upright; large-angle righting & storm survival remain open (DD-09).",
             )}
           </div>
+        </>
+      )}
 
-          {/* True 1:1 Isotropic-Scale Dimensioned Cross-Section SVG */}
-          {sec && hull && areas && stability && (
-            <div className="shrink-0 rounded-lg border border-slate-800/90 bg-slate-950/75 p-2 space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
-                <span className="font-semibold text-slate-200">
-                  1:1 Isotropic Cross-Section (px/m<sub>x</sub> = px/m<sub>y</sub>)
-                </span>
-                <span
-                  className={`font-mono-num text-[10px] ${
-                    feasibility.spar_spare_height_m === null ? "text-amber-300" : "text-cyan-300"
-                  }`}
-                >
-                  Spare H ={" "}
-                  {feasibility.spar_spare_height_m !== null
-                    ? formatUncertain(feasibility.spar_spare_height_m, mode, 2, true)
-                    : "Undetermined"}
-                </span>
-              </div>
-              {hasUnknownInputs && (
-                <div className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-950/45 px-2 py-0.5 text-[10px] text-amber-200">
-                  <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
-                  <span>Nominal preview geometry (unknown input)</span>
-                </div>
-              )}
+      {/* True 1:1 Isotropic-Scale Dimensioned Cross-Section SVG (watermarked preview only when stale) */}
+      {sec && hull && svgAreas && svgStability && (
+        <div className="shrink-0 rounded-lg border border-slate-800/90 bg-slate-950/75 p-2 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
+            <span className="font-semibold text-slate-200">
+              1:1 Isotropic Cross-Section (px/m<sub>x</sub> = px/m<sub>y</sub>)
+            </span>
+            {isStalePreview ? (
+              <span className="inline-flex items-center gap-1 rounded border border-amber-500/60 bg-amber-950/70 px-1.5 py-0.5 font-mono-num text-[9.5px] font-bold text-amber-200">
+                <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+                STALE PREVIEW — Inputs Changed (Verdict Suppressed)
+              </span>
+            ) : (
+              <span
+                className={`font-mono-num text-[10px] ${
+                  feasibility?.spar_spare_height_m === null ? "text-amber-300" : "text-cyan-300"
+                }`}
+              >
+                Spare H ={" "}
+                {feasibility && feasibility.spar_spare_height_m !== null
+                  ? formatUncertain(feasibility.spar_spare_height_m, mode, 2, true)
+                  : "Undetermined"}
+              </span>
+            )}
+          </div>
+          {!isStalePreview && hasUnknownInputs && (
+            <div className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-950/45 px-2 py-0.5 text-[10px] text-amber-200">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+              <span>Nominal preview geometry (unknown input)</span>
+            </div>
+          )}
 
-              <div className="flex items-center justify-center">
-                <svg
-                  role="img"
-                  aria-label={`True 1-to-1 isotropic scale buoy cross-section. Aperture diameter ${areas.aperture_diameter_m.toFixed(2)} m, collar diameter ${hull.collar_diameter_m.toFixed(2)} m, spar diameter ${hull.spar_diameter_m.toFixed(2)} m, ${
-                    feasibility.spar_spare_height_m !== null
-                      ? `spare spar height ${feasibility.spar_spare_height_m.nominal.toFixed(2)} m`
-                      : "spare spar height undetermined"
-                  }.`}
-                  viewBox={`${vbMinX.toFixed(1)} ${vbMinY.toFixed(1)} ${vbWidth.toFixed(1)} ${vbHeight.toFixed(1)}`}
-                  preserveAspectRatio="xMidYMid meet"
-                  className="w-full h-[360px] select-none rounded bg-[#060c1a]"
-                >
+          <div className="flex items-center justify-center">
+            <svg
+              role="img"
+              aria-label={
+                isStalePreview
+                  ? "Stale preview buoy cross-section geometry — inputs changed and verdicts suppressed."
+                  : `True 1-to-1 isotropic scale buoy cross-section. Aperture diameter ${svgAreas.aperture_diameter_m.toFixed(2)} m, collar diameter ${hull.collar_diameter_m.toFixed(2)} m, spar diameter ${hull.spar_diameter_m.toFixed(2)} m, ${
+                      feasibility && feasibility.spar_spare_height_m !== null
+                        ? `spare spar height ${feasibility.spar_spare_height_m.nominal.toFixed(2)} m`
+                        : "spare spar height undetermined"
+                    }.`
+              }
+              viewBox={`${vbMinX.toFixed(1)} ${vbMinY.toFixed(1)} ${vbWidth.toFixed(1)} ${vbHeight.toFixed(1)}`}
+              preserveAspectRatio="xMidYMid meet"
+              className={`w-full h-[360px] select-none rounded bg-[#060c1a] ${
+                isStalePreview ? "opacity-55" : ""
+              }`}
+            >
                   {/* Sky (z > 0) and Sea (z <= 0) Backdrop */}
                   <rect
                     x={vbMinX}
@@ -653,12 +782,12 @@ export function PhysicalFeasibilityPanel({
                   {/* Axisymmetric Section Blocks (true physical coordinates, zero shrinking!) */}
                   {blocks.map((block, idx) => renderBlockRects(block, U, strokeThin, idx))}
 
-                  {/* Explicit Rejected Flat Receiver Label when !areas.spar_receiver_fits */}
-                  {!areas.spar_receiver_fits && (() => {
-                    const isGrossFail = areas.spar_receiver_gross_margin_m < 0;
+                  {/* Explicit Rejected Flat Receiver Label when !svgAreas.spar_receiver_fits */}
+                  {!svgAreas.spar_receiver_fits && (() => {
+                    const isGrossFail = svgAreas.spar_receiver_gross_margin_m < 0;
                     const labelText = isGrossFail
                       ? `Spar Ø${hull.spar_diameter_m.toFixed(2)}m < D_win (→ collar)`
-                      : `Spar bore Ø${areas.spar_usable_diameter_m.toFixed(2)}m < D_win (→ collar)`;
+                      : `Spar bore Ø${svgAreas.spar_usable_diameter_m.toFixed(2)}m < D_win (→ collar)`;
                     const pillCenterY = hull.collar_draft_m * U + 18 * kScale;
                     const pillW = (isGrossFail ? 164 : 186) * kScale;
                     const pillH = 14 * kScale;
@@ -749,8 +878,8 @@ export function PhysicalFeasibilityPanel({
                       fontSize={fontSm}
                       fontFamily="monospace"
                     >
-                      D_ap={areas.aperture_diameter_m.toFixed(2)}m · D_win=
-                      {areas.receiver_window_diameter_m.toFixed(2)}m
+                      D_ap={svgAreas.aperture_diameter_m.toFixed(2)}m · D_win=
+                      {svgAreas.receiver_window_diameter_m.toFixed(2)}m
                     </text>
                   </g>
 
@@ -776,7 +905,7 @@ export function PhysicalFeasibilityPanel({
                         x2={markerX - 8 * kScale}
                         y2={-sec.z_g_m * U}
                         stroke={
-                          stability.gm_effective_m && stability.gm_effective_m.nominal > 0
+                          svgStability.gm_effective_m && svgStability.gm_effective_m.nominal > 0
                             ? "#10b981"
                             : "#f43f5e"
                         }
@@ -880,17 +1009,19 @@ export function PhysicalFeasibilityPanel({
                     Ballast
                   </span>
                 </div>
-                {stability.gm_effective_m && stability.gm_free_surface_correction_m && (
-                  <span className="font-mono-num text-slate-300">
-                    GM<sub>eff</sub>={formatSigned(stability.gm_effective_m.nominal, 3)}m (FSC −
-                    {stability.gm_free_surface_correction_m.nominal.toFixed(3)}m)
-                  </span>
-                )}
+                {!isStalePreview &&
+                  stability?.gm_effective_m &&
+                  stability?.gm_free_surface_correction_m && (
+                    <span className="font-mono-num text-slate-300">
+                      GM<sub>eff</sub>={formatSigned(stability.gm_effective_m.nominal, 3)}m (FSC −
+                      {stability.gm_free_surface_correction_m.nominal.toFixed(3)}m)
+                    </span>
+                  )}
               </div>
             </div>
           )}
 
-          {/* Direct-Manipulation Packaging & Loading Controls (does NOT re-run thermal ODE) */}
+          {/* Direct-Manipulation Packaging & Loading Controls (always available; does NOT re-run thermal ODE) */}
           <fieldset className="shrink-0 space-y-2.5 rounded-lg border border-slate-800/90 bg-slate-950/60 p-2.5">
             <legend className="flex items-center gap-1.5 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-cyan-300">
               <Anchor className="h-3.5 w-3.5" aria-hidden="true" />
@@ -899,11 +1030,15 @@ export function PhysicalFeasibilityPanel({
 
             {/* Uncertainty Mode Toggle */}
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px]">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-medium text-slate-200">Uncertainty Envelope</span>
-                <span className="font-mono-num text-[10px] text-slate-400">
-                  {feasibility.corner_count.toLocaleString()} corner
-                  {feasibility.corner_count > 1 ? "s" : ""}
+                <span
+                  className="font-mono-num text-[10px] text-slate-400"
+                  title="Certified interval bounds + 16,384 corner witnesses in 14-D Range Box mode"
+                >
+                  {options.uncertainty_mode === "interval_box"
+                    ? `Certified box + ${(feasibility?.corner_count ?? 16384).toLocaleString()} witnesses`
+                    : "1 nominal point"}
                 </span>
               </div>
               <div
@@ -913,13 +1048,18 @@ export function PhysicalFeasibilityPanel({
               >
                 {(
                   [
-                    ["interval_box", "14-D Range Box"],
-                    ["fixed_nominal", "Fixed Nominal"],
-                  ] as Array<[UncertaintyMode, string]>
-                ).map(([m, lbl]) => (
+                    [
+                      "interval_box",
+                      "14-D Range Box",
+                      "Certified interval bounds + 16,384 corner witnesses",
+                    ],
+                    ["fixed_nominal", "Fixed Nominal", "Single deterministic nominal point"],
+                  ] as Array<[UncertaintyMode, string, string]>
+                ).map(([m, lbl, tip]) => (
                   <button
                     key={m}
                     type="button"
+                    title={tip}
                     aria-pressed={options.uncertainty_mode === m}
                     onClick={() => onPatchOptions({ uncertainty_mode: m })}
                     className={`rounded px-2 py-1 font-medium transition-colors ${
@@ -1063,8 +1203,8 @@ export function PhysicalFeasibilityPanel({
             </div>
           </fieldset>
 
-          {/* Compact Engineering Breakdown: Areas + Top Uncertainties + Mass Ledger + M4 Fixture */}
-          {areas && massBudget && (
+          {/* Compact Engineering Breakdown: Areas + Top Uncertainties + Mass Ledger + M4 Fixture (strictly current) */}
+          {feasibility && areas && massBudget && (
             <div className="shrink-0 space-y-2">
               {/* Collapsible Areas & Uncertainties Drawer */}
               <div className="rounded-lg border border-slate-800/90 bg-slate-950/65">
@@ -1096,7 +1236,7 @@ export function PhysicalFeasibilityPanel({
                           {areas.aperture_area_m2.toFixed(2)} m² (Ø{areas.aperture_diameter_m.toFixed(2)}m)
                         </div>
                         <div className="text-[9.5px] text-slate-400">
-                          Overhang: {formatSigned(areas.radial_overhang_m, 3)} m
+                          Overhang: {formatSigned(areas.radial_overhang_m, 3)} m/side
                         </div>
                       </div>
                       <div className="rounded border border-slate-800 bg-slate-900/70 p-1.5">
@@ -1104,10 +1244,15 @@ export function PhysicalFeasibilityPanel({
                         <div className="font-semibold text-cyan-200">
                           {areas.receiver_area_m2.toFixed(3)} m² (Ø{areas.receiver_window_diameter_m.toFixed(2)}m)
                         </div>
-                        <div className={`text-[9.5px] ${areas.spar_receiver_fits ? "text-emerald-300" : "text-rose-300"}`}>
+                        <div
+                          className={`text-[9.5px] leading-snug ${
+                            areas.spar_receiver_fits ? "text-emerald-300" : "text-rose-300"
+                          }`}
+                          title={`One-sided radial clearances — spar usable: ${formatSigned(areas.spar_receiver_usable_margin_m, 3)} m/side, spar gross: ${formatSigned(areas.spar_receiver_gross_margin_m, 3)} m/side, collar usable: ${formatSigned(areas.collar_receiver_radial_margin_m, 3)} m/side`}
+                        >
                           {areas.spar_receiver_fits
-                            ? "Fits spar"
-                            : `Spar rejected → collar (+${areas.collar_receiver_radial_margin_m.toFixed(2)}m)`}
+                            ? `Fits spar (${formatSigned(areas.spar_receiver_usable_margin_m, 2)} m/side)`
+                            : `Spar ${formatSigned(areas.spar_receiver_usable_margin_m, 2)} m/side (gross ${formatSigned(areas.spar_receiver_gross_margin_m, 2)}) → collar ${formatSigned(areas.collar_receiver_radial_margin_m, 2)} m/side`}
                         </div>
                       </div>
                       <div className="rounded border border-slate-800 bg-slate-900/70 p-1.5">
@@ -1116,7 +1261,7 @@ export function PhysicalFeasibilityPanel({
                           {areas.a_wall_m2.toFixed(3)} m²/stage
                         </div>
                         <div className="text-[9.5px] text-slate-400">
-                          Folded extra H: +{areas.folded_hx_extra_height_per_stage_m.toFixed(3)} m
+                          Folded extra H: {formatSigned(areas.folded_hx_extra_height_per_stage_m, 3)} m
                         </div>
                       </div>
                       <div className="rounded border border-slate-800 bg-slate-900/70 p-1.5">
@@ -1303,8 +1448,6 @@ export function PhysicalFeasibilityPanel({
               </div>
             </div>
           )}
-        </>
-      )}
     </section>
   );
 }

@@ -1181,7 +1181,7 @@ def test_feasibility_endpoint_verdicts_uncertainty_and_missing_inputs(
     assert d_box["overall_verdict"] == "UNDETERMINED"
     assert d_box["corner_count"] == 16384
     assert d_box["areas"]["spar_receiver_fits"] is False
-    assert d_box["areas"]["collar_receiver_radial_margin_m"] > 0.0
+    assert d_box["areas"]["collar_receiver_radial_margin_m"] == pytest.approx(0.282, abs=0.01)
     assert d_box["m4_rao_reference_only"] is True
     assert len(d_box["top_uncertainties"]) == 5
     assert d_box["top_uncertainties"][0]["parameter"] == "stage_module_height_m"
@@ -1409,3 +1409,125 @@ def test_sweep_attaches_physical_feasibility_verdict_and_spare_height_matrices(
     sw_unk = resp_unk_sw.json()
     assert sw_unk["physical_feasibility_verdict"] == [["UNDETERMINED"], ["UNDETERMINED"]]
     assert sw_unk["physical_spare_height_nominal_m"] == [[None], [None]]
+
+
+def test_feasibility_astra_counterexample_and_seal_advisory_wiring(
+    client: TestClient,
+) -> None:
+    """Verify Astra M5 counterexample & simultaneous peak-snapshot seal_advisory wiring."""
+    sd_cfg = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    # 1. Astra counterexample: N=10, A_ap=2.68, C=2.0, ballast_z_offset_m=0.40
+    # Must return UNDETERMINED (including stability_check) across all 3 endpoints!
+    cfg_counter = {
+        **sd_cfg,
+        "n_stages": 10,
+        "aperture_area_m2": 2.68,
+        "concentration_ratio": 2.0,
+    }
+    opts_counter = {
+        "uncertainty_mode": "interval_box",
+        "ballast_z_offset_m": 0.40,
+    }
+
+    r_feas = client.post(
+        "/api/feasibility",
+        json={"config": cfg_counter, "options": opts_counter},
+    )
+    assert r_feas.status_code == 200
+    _assert_no_nan_or_inf_text(r_feas.text)
+    d_feas = r_feas.json()
+    assert d_feas["overall_verdict"] == "UNDETERMINED"
+    assert d_feas["stability_check"]["verdict"] == "UNDETERMINED"
+
+    r_sim = client.post(
+        "/api/simulate",
+        json={
+            "config": cfg_counter,
+            "engine": "mojo",
+            "dt_s": 300.0,
+            "feasibility_options": opts_counter,
+        },
+    )
+    assert r_sim.status_code == 200
+    d_sim = r_sim.json()
+    assert d_sim["physical_feasibility"]["overall_verdict"] == "UNDETERMINED"
+    assert d_sim["physical_feasibility"]["stability_check"]["verdict"] == "UNDETERMINED"
+
+    r_sw = client.post(
+        "/api/sweep",
+        json={
+            "config": cfg_counter,
+            "stages": [10],
+            "concentrations": [2.0],
+            "engine": "mojo",
+            "dt_s": 300.0,
+            "feasibility_options": opts_counter,
+        },
+    )
+    assert r_sw.status_code == 200
+    assert r_sw.json()["physical_feasibility_verdict"] == [["UNDETERMINED"]]
+
+    # 2. Gravity loop seal advisory on N=3, A_ap=4.0, C=5.0:
+    # Standalone /api/feasibility (no vapor temps) vs /api/simulate (simultaneous peak snapshot)
+    cfg_loop = {
+        **sd_cfg,
+        "n_stages": 3,
+        "aperture_area_m2": 4.0,
+        "concentration_ratio": 5.0,
+    }
+    opts_loop = {
+        "uncertainty_mode": "fixed_nominal",
+        "stage_seal_mode": "gravity_loop_seal",
+    }
+
+    r_loop_solo = client.post(
+        "/api/feasibility",
+        json={"config": cfg_loop, "options": opts_loop},
+    )
+    assert r_loop_solo.status_code == 200
+    d_solo = r_loop_solo.json()
+    assert d_solo["overall_verdict"] == "PASS"
+    adv_solo = d_solo["seal_advisory"]
+    assert adv_solo["seal_mode"] == "gravity_loop_seal"
+    assert adv_solo["pressure_and_routing_verified"] is False
+    assert adv_solo["snapshot_max_delta_p_kpa"] is None
+    assert adv_solo["snapshot_required_static_head_m"] is None
+    assert adv_solo["snapshot_head_shortfall_flag"] is False
+
+    r_loop_sim = client.post(
+        "/api/simulate",
+        json={
+            "config": cfg_loop,
+            "engine": "mojo",
+            "dt_s": 120.0,
+            "feasibility_options": opts_loop,
+        },
+    )
+    assert r_loop_sim.status_code == 200
+    d_lsim = r_loop_sim.json()
+    pf_sim = d_lsim["physical_feasibility"]
+    assert pf_sim["overall_verdict"] == "PASS"
+    adv_sim = pf_sim["seal_advisory"]
+    assert adv_sim["pressure_and_routing_verified"] is False
+    assert adv_sim["snapshot_head_shortfall_flag"] is True
+    assert adv_sim["snapshot_max_delta_p_kpa"] is not None
+    assert adv_sim["snapshot_required_static_head_m"] is not None
+    assert adv_sim["snapshot_required_static_head_m"] > 1.80
+
+    # Passing the same snapshot vapor temps directly into POST /api/feasibility reproduces it
+    snap_tv = [st["t_v_k_peak"] for st in d_lsim["stage_waterfall"]["stages"]]
+    r_loop_direct = client.post(
+        "/api/feasibility",
+        json={
+            "config": cfg_loop,
+            "options": opts_loop,
+            "stage_vapor_temps_k": snap_tv,
+        },
+    )
+    assert r_loop_direct.status_code == 200
+    adv_dir = r_loop_direct.json()["seal_advisory"]
+    assert adv_dir["snapshot_head_shortfall_flag"] is True
+    assert adv_dir["snapshot_required_static_head_m"] == pytest.approx(
+        adv_sim["snapshot_required_static_head_m"], rel=1.0e-12
+    )

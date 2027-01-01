@@ -22,6 +22,7 @@ import type {
   ScalingStatus,
   SimulateResponse,
 } from "../types/api";
+import type { FeasibilityHeaderStatus } from "../utils/feasibilityState";
 import { formatFixed, formatHoursHHMM, formatMs, formatSigned } from "../utils/format";
 
 export interface BenchmarkSnapshot {
@@ -39,6 +40,7 @@ interface TopHeaderProps {
   onSelectPreset: (preset: PresetItem) => void;
   simulation: SimulateResponse | null;
   feasibility: PhysicalFeasibilityResponse | null;
+  feasibilityStatus: FeasibilityHeaderStatus;
   isLoading: boolean;
   isSlowSolve: boolean;
   isBenchmarking: boolean;
@@ -68,6 +70,7 @@ export function TopHeader({
   onSelectPreset,
   simulation,
   feasibility,
+  feasibilityStatus,
   isLoading,
   isSlowSolve,
   isBenchmarking,
@@ -258,7 +261,7 @@ export function TopHeader({
         </div>
 
         <div className="flex items-center gap-2 min-h-[22px]">
-          {feasibility && (
+          {feasibility !== null ? (
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px] font-semibold ${
                 feasibility.overall_verdict === "PASS"
@@ -285,6 +288,24 @@ export function TopHeader({
                 <HelpCircle className="h-3 w-3 text-amber-300" aria-hidden="true" />
               )}
               <span>{feasibility.overall_verdict}</span>
+            </span>
+          ) : feasibilityStatus === "PENDING" ? (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/45 bg-cyan-950/55 px-2.5 py-0.5 font-mono-num text-[11px] font-semibold text-cyan-200"
+              title="Evaluating M5 physical packaging and hydrostatic stability for the active inputs (prior verdict suppressed)"
+            >
+              <Loader2 className="h-3 w-3 animate-spin text-cyan-300" aria-hidden="true" />
+              <span>M5 Physical: Updating…</span>
+            </span>
+          ) : (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1 rounded-full border border-rose-500/55 bg-rose-950/65 px-2.5 py-0.5 font-mono-num text-[11px] font-semibold text-rose-200"
+              title="M5 physical feasibility check is unavailable or failed for the active inputs — prior verdict suppressed"
+            >
+              <ShieldAlert className="h-3 w-3 text-rose-300" aria-hidden="true" />
+              <span>M5 Physical: UNAVAILABLE</span>
             </span>
           )}
           {isLoading && (

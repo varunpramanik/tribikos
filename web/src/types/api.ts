@@ -52,6 +52,7 @@ export const DEFAULT_FEASIBILITY_OPTIONS: FeasibilityOptions = {
 export interface FeasibilityRequest {
   config: SimulationConfig;
   options: FeasibilityOptions;
+  stage_vapor_temps_k?: number[] | null;
 }
 
 export interface UncertainScalar {
@@ -189,6 +190,17 @@ export interface ScaleSectionGeometry {
   blocks: ScaleSectionBlock[];
 }
 
+export interface SealHydraulicsAdvisory {
+  seal_mode: StageSealMode;
+  pressure_and_routing_verified: boolean;
+  max_single_module_static_head_m: number;
+  max_single_module_static_head_kpa: number;
+  snapshot_max_delta_p_kpa: number | null;
+  snapshot_required_static_head_m: number | null;
+  snapshot_head_shortfall_flag: boolean;
+  note: string;
+}
+
 export interface UncertaintySensitivityEntry {
   parameter: string;
   unit: string;
@@ -222,6 +234,7 @@ export interface PhysicalFeasibilityResponse {
   mass_budget: MassBudgetSummary;
   stability: StabilitySummary;
   section_geometry: ScaleSectionGeometry;
+  seal_advisory: SealHydraulicsAdvisory;
   m4_rao_reference_only: boolean;
   m4_rao_reference_reason: string;
   missing_inputs: string[];
