@@ -332,3 +332,81 @@ The **Physics & Mojo FFI Critic** must verify that `tests/test_physics_vv.py` (M
      - Zero distillation and dormant status: $M_{d,\text{total}} = 0.0\text{ kg}$, `SOLVER_STATUS_CODE == 1` (`DORMANT_OR_BPE_CHOKED`), $\varepsilon_{\text{mass}} = 0$, $\varepsilon_{\text{salt}} = 0$, $\varepsilon_{\text{energy}} < 10^{-10}$.
      - Exact First-Law storage: $\Delta H_1 = Q_{\text{solar,total}} = \mathbf{9,597.481087\text{ J}}$ (`rtol = 1e-6`).
      - Exact Second-Law stored thermal exergy: $\Xi_{\text{in}} = B_{\text{stored}} = M_1 \int_{293.15}^{293.35} c_{p,\text{sw}}(T, 0.035)(1 - 293.15/T)\,dT = \mathbf{3.272437\text{ J}}$ (`rtol = 1e-4`), proving `EXERGY_THERMAL_IN_TOTAL_J` equals stored thermal exergy rather than claimed exergy destruction.
+
+---
+
+## 6. Physical Packaging, Mass Distribution & Hydrostatic Stability (`Milestone 5`)
+
+Milestone 5 screens whether a collector and $N$-stage MED distillation stack physically fit inside the buoy hull, balance flotation at the intended design waterline ($z = 0$) without invisible ballast, and maintain a positive initial metacentric height ($GM_{\text{eff}} > 0$) near upright. **None of the M1–M4 thermal/optical equations or the frozen `FFI_ABI_VERSION = 1` Mojo ABI are modified.** All equations, parameters, and margins are strictly in **base SI** ($\text{m}, \text{m}^2, \text{m}^3, \text{m}^4, \text{kg}, \text{kg/m}^3$).
+
+### 6.1 Canonical Stepped-Spar Hull & Coordinate System (`REFERENCE_SPAR_HULL`)
+
+Vertical coordinates measure elevation $z$ with the calm design waterline at **$z = 0.000\text{ m}$** and **positive upward ($+z$)**. The canonical submerged hull matches `SPAR_GEOM` in `notebooks/colab_level2_surrogate.ipynb` verbatim, with above-water freeboard specified separately (zero displaced volume at $z = 0$):
+
+| Hull Section | Radius $R$ ($\text{m}$) | Diameter $D$ ($\text{m}$) | Elevation Span $z$ ($\text{m}$) | Axial Length ($\text{m}$) | Displaced at $z = 0$? |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Freeboard Coaming** | `0.720` | `1.440` | `[0.000, +0.300]` | `0.300` | No (above waterline) |
+| **Upper Buoyancy Collar** | `0.720` | `1.440` | `[-0.450, 0.000]` | `0.450` | Yes ($V_c = 0.732871\text{ m}^3$) |
+| **Submerged Spar Trunk** | `0.340` | `0.680` | `[-3.800, -0.450]` | `3.350` | Yes ($V_s = 1.216613\text{ m}^3$) |
+| **Watertight Damping Plate** | `0.780` | `1.560` | `[-3.880, -3.800]` | `0.080` | Yes ($V_p = 0.152908\text{ m}^3$) |
+
+### 6.2 Waterline Hydrostatics & Standalone M4 Cylinder Fixture
+
+Given seawater density $\rho_{\text{sw}}(T_{K,\text{sea}}, s_{\text{sea}})$ from Sharqawy Eq. (8) (§2.3):
+
+$$V_{\text{disp}} = \pi R_c^2 d_c + \pi R_s^2 (d_s - d_c) + \pi R_p^2 (d_p - d_s), \qquad M_{\text{disp}} = \rho_{\text{sw}} V_{\text{disp}}$$
+
+$$z_B = \frac{V_c (-d_c / 2) + V_s \big(-(d_c + d_s) / 2\big) + V_p \big(-(d_s + d_p) / 2\big)}{V_{\text{disp}}}$$
+
+$$I_{wp} = \frac{\pi}{4} R_c^4, \qquad BM = \frac{I_{wp}}{V_{\text{disp}}}, \qquad z_M = z_B + BM$$
+
+- **Standalone M4 Ideal-Cylinder Fixture (`evaluate_m4_hydrostatic_fixture`):** At $T_{K,\text{sea}} = 293.15\text{ K}, s_{\text{sea}} = 0.035\text{ kg/kg}$ ($\rho_{\text{sw}} = 1024.910933\text{ kg/m}^3$), the canonical hull yields $V_{\text{disp}} = 2.102392\text{ m}^3$, $M_{\text{disp}} = 2154.7640\text{ kg}$, $z_B = -1.587413\text{ m}$, $I_{wp} = 0.211067\text{ m}^4$, $BM = 0.100394\text{ m}$, and $z_M = -1.487020\text{ m}$. Using the M4 **assumed** $z_G = -1.600\text{ m}$ reproduces uncorrected $GM_{\text{M4}} = z_M - (-1.600) = +0.112980\text{ m}$. This fixture is kept **strictly separate** from the component-summed $z_G$ derived in §6.5.
+
+### 6.3 Material Constants & Explicit Uncertainty Intervals
+
+No unknown assumption is tuned to force a design to pass. Every material density and engineering uncertainty interval `[low, nominal, high]` carries an explicit engineering basis:
+
+- **Locked Material Densities:** `316L` stainless steel hull $\rho = 7980\text{ kg/m}^3$; `90-10 CuNi` heat-transfer walls & trays $\rho = 8940\text{ kg/m}^3$; fused-silica quartz window $\rho = 2203\text{ kg/m}^3$; UV-PMMA Fresnel dome $\rho = 1190\text{ kg/m}^3$; closed-cell marine PIR insulation $\rho = 48\text{ kg/m}^3$ ($k \approx 0.024\text{ W/(m}\cdot\text{K)}$); damping-plate syntactic foam core $\rho = 120\text{ kg/m}^3$.
+- **Uncertain Packaging & Structural Ranges (`PackagingAssumptions`):**
+
+| Parameter | `[low, nominal, high]` | Unit | Engineering Basis |
+| :--- | :---: | :---: | :--- |
+| `collar_shell_thickness_m` | `[0.005, 0.006, 0.008]` | $\text{m}$ | ASME VIII-1 external vacuum + wave-slap `316L` shell |
+| `spar_shell_thickness_m` | `[0.004, 0.005, 0.0065]` | $\text{m}$ | ASME VIII-1 external vacuum + `3.8 m` hydrostatic head `316L` shell |
+| `stiffener_mass_factor` | `[1.15, 1.25, 1.35]` | $-$ | Ring stiffeners, weldments, and bolted vacuum flanges |
+| `insulation_thickness_m` | `[0.025, 0.030, 0.040]` | $\text{m}$ | Closed-cell marine PIR jacket matching $(UA)_{\text{shell}} \approx 0.80\text{ W/K}$ |
+| `radial_service_clearance_m` | `[0.035, 0.045, 0.055]` | $\text{m}$ | Annular pipe, distillate downcomer, and vacuum/NCG chase |
+| `stage_module_height_m` (`float_orifice`) | `[0.25, 0.33, 0.42]` | $\text{m}$ | Compact mechanical float-orifice inter-stage trap + demister + vapor plenum |
+| `stage_module_height_m` (`gravity_loop_seal`) | `[0.55, 0.62, 0.70]` | $\text{m}$ | Passive hydrostatic U-trap holding $\Delta P_{1\to 2} \approx 6\text{ kPa}$ ($\sim 0.60\text{ m}$ head) |
+| `stage1_headspace_m` | `[0.16, 0.20, 0.24]` | $\text{m}$ | Stage-1 boiling splash disengagement + stainless wire-mesh demister |
+| `downstream_stage_holdup_kg` | `[1.0, 1.8, 2.8]` | $\text{kg}$ | Downstream boiling brine tray + seal liquid inventory per stage |
+| `dome_areal_mass_kg_m2` | `[14.0, 20.0, 28.0]` | $\text{kg/m}^2$ | Ribbed UV-PMMA Fresnel dome + bezel per curved surface area ($1.35\,A_{\text{ap}}$) |
+| `outrigger_areal_mass_kg_m2` | `[12.0, 18.0, 26.0]` | $\text{kg/m}^2$ | Cantilevered `316L` support ring over $\max(0, A_{\text{ap}} - \pi R_c^2)$ at $z = +h_{\text{fb}}$ |
+| `aux_equipment_mass_kg` | `[28.0, 40.0, 55.0]` | $\text{kg}$ | Vacuum/NCG pump, feed/distillate micro-pumps, valves, sensors & buffer battery |
+| `aux_bay_height_m` | `[0.22, 0.28, 0.35]` | $\text{m}$ | Upper spar auxiliary bay immediately below collar step |
+| `condenser_base_height_m` | `[0.24, 0.30, 0.36]` | $\text{m}$ | Submerged hull condenser shell/fin minimum height ($\ge A_{\text{hull}}/(\pi D_{s,\text{inner}})$) |
+| `ballast_density_kg_m3` (`cast_iron`, default) | `[6200, 6800, 7200]` | $\text{kg/m}^3$ | Fitted cast-iron ballast pigs (`steel_shot`: `[4300, 4600, 4900]`; `concrete`: `[2300, 2400, 2500]`; `lead`: `[10800, 11100, 11340]`) |
+
+### 6.4 Area Distinctions, Receiver Placement & Axial Stack Fit
+
+1. **Optical Aperture vs. Collar Outer Diameter:** $D_{\text{ap}} = 2\sqrt{A_{\text{ap}}/\pi}$ (`1.595769 m` at `2.0 m²` vs collar `1.440 m`, giving `+0.077885 m` radial overhang). Overhang alone does not reject the concept; it adds outrigger structural mass above $z = 0$.
+2. **Flat Transverse Receiver (`A_abs = A_ap / C`) — Spar Rejection vs. Collar Evaluation:**
+   - Window diameter $D_{\text{win}} = 2\sqrt{A_{\text{abs}}/\pi}$ and clamped vacuum quartz thickness $t_{\text{win}} = \max(0.010,\; 0.081 R_{\text{win}})$ (Roark clamped circular plate, $105\text{ kPa}$ vacuum, $12\text{ MPa}$ allowable fused-silica bending stress).
+   - Usable internal bores deduct shell thickness, insulation, and service chase: $D_{s,\text{usable}} = 2(R_s - t_{\text{shell},s} - t_{\text{ins}} - c_{\text{service}})$ (`0.520 m` nominal) and $D_{c,\text{usable}} = 2(R_c - t_{\text{shell},c} - t_{\text{ins}} - c_{\text{service}})$ (`1.278 m` nominal).
+   - At $A_{\text{ap}} = 2.0\text{ m}^2, C = 5\times$, $A_{\text{abs}} = 0.400\text{ m}^2$ ($D_{\text{win}} = 0.713650\text{ m}$) exceeds even the spar's gross outer diameter (`0.680 m`, gross area `0.363168 m²`). Spar receiver placement is **explicitly rejected**, and collar placement is evaluated independently on radial margin $D_{c,\text{usable}} - D_{\text{win}}$ and axial margin $(d_c + h_{\text{fb}}) - (h_{\text{bezel}} + t_{\text{win}} + h_{\text{seal}} + h_{\text{head},1} + h_{\text{pool},1} + t_{\text{ins}} + t_{\text{shell},c})$, where the `0.050 m` window flange height splits into `0.020 m` upper bezel above the quartz window (`z_win_top = h_fb - 0.020`) and `0.030 m` lower vacuum seal between the window bottom and Stage-1 vapor headspace so `collar_rx_axial_margin == 0` closes with exact block contact.
+3. **Heat-Transfer Wall Area ($A_{\text{wall}}$) vs. Physical Spar Cross-Section ($A_{s,\text{usable}}$):** Effective wall area $A_{\text{wall}}$ is tracked separately from $A_{s,\text{usable}} = \frac{\pi}{4} D_{s,\text{usable}}^2$. When $A_{\text{wall}} > A_{s,\text{usable}}$, pleated/finned cassettes add axial height $\Delta h_{\text{hx}} = (A_{\text{wall}} - A_{s,\text{usable}}) / (\beta_{\text{fin}} A_{s,\text{usable}})$ ($\beta_{\text{fin}} = 50.0\text{ m}^2/\text{m}^3$) and corresponding `90-10 CuNi` fin mass rather than falsely rejecting the layout.
+4. **Spar Axial Stack, Onboard Distillate Bladder & Ballast Cavity:** When `retained_product_mass_kg > 0`, onboard freshwater is stored inside a pressed-full flexible elastomeric potable-water bladder immediately below the submerged condenser occupying physical volume $V_{\text{storage}} = M_{\text{ret}} / \rho_{d,\text{ref}}$ ($\rho_{d,\text{ref}} = 998.2336\text{ kg/m}^3$) and axial height $h_{\text{storage}} = V_{\text{storage}} / A_{s,\text{inner}}$ (with zero air–water free-surface sloshing). Total spar stack height is $h_{\text{stack}} = h_{\text{aux}} + (N - 1)(h_{\text{stage}} + \Delta h_{\text{hx}}) + h_{\text{cond}} + h_{\text{storage}} + h_{\text{bot}}$ ($h_{\text{bot}} = 0.040\text{ m}$), pre-ballast space is $h_{\text{pre}} = L_{\text{spar}} - h_{\text{stack}}$, and spare height after required solid ballast ($h_{\text{ballast}} = V_{\text{ballast,req}} / A_{s,\text{inner}}$) plus optional vertical shelf offset $\Delta z_{\text{ballast}} \ge 0$ is $h_{\text{spare}} = h_{\text{pre}} - (h_{\text{ballast}} + \Delta z_{\text{ballast}})$.
+
+### 6.5 Mass Separation, Balanced-Draft Gate, Free-Surface Stability & Verdict Logic
+
+- **Strict Mass Separation:** Dry structural/equipment mass $M_{\text{dry}}$ (with collar wall and bottom step-ring PIR insulation weighted at their separate vertical centroids), operating liquid inventory $M_{\text{liq}}$ (including exact Stage-1 holdup $M_1 = 12.0\text{ kg}$ default + $(N-1)$ downstream brine trays + optional pressed-full onboard distillate bladder, `0 kg` for continuous export), and solid ballast $M_{\text{ballast}} = M_{\text{disp}} - (M_{\text{dry}} + M_{\text{liq}})$ are itemized separately.
+- **No Invisible Ballast & Watertight Containment Gate:** If $M_{\text{ballast}} < -\text{tol}_{\text{draft}}$ (`0.5 kg`), the design is **overweight** at $z = 0$. If $h_{\text{pre}} - \Delta z_{\text{ballast}} < 0$ or $M_{\text{ballast}} / \rho_{\text{ballast}} > \max(0, h_{\text{pre}} - \Delta z_{\text{ballast}}) A_{s,\text{inner}}$, **ballast cavity volume fails**. Balanced-draft $z_G$ and $GM$ are **strictly withheld (`None`)** whenever the nominal design fails EITHER flotation/ballast balance OR watertight hull containment (`fit_margin < 0`).
+- **Component-Summed $z_G$ & Free-Surface-Corrected Initial Stability:** At a balanced, contained draft ($\left|\sum m_i - M_{\text{disp}}\right| \le \text{tol}_{\text{draft}}$ and `fit_margin >= 0`):
+
+$$z_G = \frac{\sum_i m_i z_i}{\sum_i m_i}, \qquad GM_{\text{uncorr}} = z_B + \frac{I_{wp}}{V_{\text{disp}}} - z_G$$
+
+$$\Delta GM_{\text{FSC}} = \frac{\rho_{\text{sw}} \left( \frac{\pi}{4} R_{\text{pool},1}^4 + (N - 1) \frac{\pi}{4} (D_{s,\text{usable}}/2)^4 \right)}{M_{\text{disp}} N_{\text{baffles}}^2}, \qquad GM_{\text{eff}} = GM_{\text{uncorr}} - \Delta GM_{\text{FSC}}$$
+
+  Positive $GM_{\text{eff}} > 0$ indicates an initial restoring tendency near upright only; large-angle righting, freeboard immersion, and storm survival remain deferred per `DD-09`. Shifting a fixed internal mass $m$ upward by $\Delta z$ at constant displacement satisfies the exact identity $\Delta GM_{\text{uncorr}} = -m \Delta z / M_{\text{disp}}$.
+- **Exact $2^{14} = 16{,}384$-Corner Hypercube & Three-State Verdict:** Every evaluation runs the nominal realization plus all exact $2^k$ `{low, high}` vertices of the active independent `UncertainRange` parameters ($2^{14} = 16{,}384$ vertices when all 14 parameters have `low < high`, eliminating any co-directional bundling bias) via vectorized NumPy arithmetic. Any missing decisive input (`None`) returns `UNDETERMINED`. Otherwise each check (`Geometric Fit`, `Flotation & Ballast Balance`, `Initial Hydrostatic Stability`) returns `PASS` iff all corners pass, `FAIL` iff all corners fail, `UNDETERMINED` if the interval spans the limit, and `NOT_APPLICABLE` for withheld stability when no corner satisfies containment and flotation balance.
+- **Reference-RAO Flag (`DD-09`):** `m4_rao_reference_only = True` whenever ANY M4 dynamic premise differs: non-`PASS` overall verdict or failed containment/balance, non-reference hull, seawater state differing from `(293.15 K, 0.035 kg/kg)`, `t_n_pitch_s != 14.0 s`, $|z_{G,\text{nom}} - (-1.600\text{ m})| > 0.02\text{ m}$, internal free-surface stiffness reduction $\Delta GM_{\text{FSC}} > 10^{-4}\text{ m}$, or component pitch inertia $|I_{55,\text{est}} - 5407.1| / 5407.1 > 5\%$.

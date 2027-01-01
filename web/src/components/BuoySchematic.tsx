@@ -1,10 +1,15 @@
 import { AlertTriangle, Compass, ShieldAlert, Waves } from "lucide-react";
 import type { CenterRayAlignmentRegime, SimulateResponse } from "../types/api";
 import { formatFixed, formatHoursHHMM } from "../utils/format";
+import type { Zone3ViewMode } from "./PhysicalFeasibilityPanel";
 
 interface BuoySchematicProps {
   simulation: SimulateResponse | null;
   onOpenExplainer: () => void;
+  zone3View?: Zone3ViewMode;
+  onZone3ViewChange?: (mode: Zone3ViewMode) => void;
+  m4RaoReferenceOnly?: boolean;
+  m4RaoReferenceReason?: string;
 }
 
 /**
@@ -98,7 +103,14 @@ function conePalette(regime: CenterRayAlignmentRegime | undefined): {
   }
 }
 
-export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProps) {
+export function BuoySchematic({
+  simulation,
+  onOpenExplainer,
+  zone3View,
+  onZone3ViewChange,
+  m4RaoReferenceOnly = false,
+  m4RaoReferenceReason = "",
+}: BuoySchematicProps) {
   const optics = simulation?.optics_wave;
   const waterfall = simulation?.stage_waterfall;
   const kpis = simulation?.kpis;
@@ -166,58 +178,90 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
       className="flex flex-col min-h-0 lg:overflow-y-auto border-r border-slate-800/90 bg-[#080e1c] p-3.5"
     >
       {/* Header with Explicit Separate Stage & Optics Reference Timestamps */}
-      <div className="shrink-0 flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-slate-800/80">
-        <div>
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-            Interactive Spar-Buoy Cross-Section
-          </h2>
-          <p className="font-mono-num text-[10.5px] text-cyan-300/90 mt-0.5">
-            {simulation && !simulation.run_completed
-              ? "Partial Pre-Failure Stage Temps"
-              : "Peak-Production Stage Temps"}{" "}
-            (t = {peakTimeLabel})
-          </p>
-          <p className="font-mono-num text-[10.5px] text-amber-200/90">
-            Optics Reference:{" "}
-            {optics
-              ? `${optics.reference_label} (θ_sun = ${formatFixed(optics.reference_solar_zenith_deg, 1)}°)`
-              : "Solar Noon"}
-          </p>
+      <div className="shrink-0 space-y-2 pb-2 border-b border-slate-800/80">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+              Interactive Spar-Buoy Cross-Section
+            </h2>
+            <p className="font-mono-num text-[10.5px] text-cyan-300/90 mt-0.5">
+              {simulation && !simulation.run_completed
+                ? "Partial Pre-Failure Stage Temps"
+                : "Peak-Production Stage Temps"}{" "}
+              (t = {peakTimeLabel})
+            </p>
+            <p className="font-mono-num text-[10.5px] text-amber-200/90">
+              Optics Reference:{" "}
+              {optics
+                ? `${optics.reference_label} (θ_sun = ${formatFixed(optics.reference_solar_zenith_deg, 1)}°)`
+                : "Solar Noon"}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {regime === "OUTSIDE_CONE_THROUGHOUT" ? (
+              <button
+                type="button"
+                onClick={onOpenExplainer}
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/70 bg-rose-950/80 px-2.5 py-1 text-[10.5px] font-semibold text-rose-100 hover:bg-rose-900/80"
+                title="Center ray stays outside ±θ_accept across the entire wave cycle at the reference Sun angle — click to explore"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
+                <span>Outside Cone Throughout · Explore Why →</span>
+              </button>
+            ) : regime === "SOMETIMES_INSIDE_CONE" ? (
+              <button
+                type="button"
+                onClick={onOpenExplainer}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/70 bg-amber-950/80 px-2.5 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-900/80"
+                title="Center ray swings into and out of ±θ_accept during each wave cycle — click to explore"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                <span>Partial Wave Spill · Explore Why →</span>
+              </button>
+            ) : (
+              <span className="rounded-full border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-200">
+                Always Inside Cone ({optics?.reference_label ?? "Noon"})
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {regime === "OUTSIDE_CONE_THROUGHOUT" ? (
-            <button
-              type="button"
-              onClick={onOpenExplainer}
-              className="inline-flex items-center gap-1 rounded-full border border-rose-500/70 bg-rose-950/80 px-2.5 py-1 text-[10.5px] font-semibold text-rose-100 hover:bg-rose-900/80"
-              title="Center ray stays outside ±θ_accept across the entire wave cycle at the reference Sun angle — click to explore"
-            >
-              <AlertTriangle className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
-              <span>Outside Cone Throughout · Explore Why →</span>
-            </button>
-          ) : regime === "SOMETIMES_INSIDE_CONE" ? (
-            <button
-              type="button"
-              onClick={onOpenExplainer}
-              className="inline-flex items-center gap-1 rounded-full border border-amber-500/70 bg-amber-950/80 px-2.5 py-1 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-900/80"
-              title="Center ray swings into and out of ±θ_accept during each wave cycle — click to explore"
-            >
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-              <span>Partial Wave Spill · Explore Why →</span>
-            </button>
-          ) : (
-            <span className="rounded-full border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-0.5 text-[10.5px] font-medium text-emerald-200">
-              Always Inside Cone ({optics?.reference_label ?? "Noon"})
-            </span>
-          )}
-        </div>
+        {zone3View && onZone3ViewChange && (
+          <div
+            role="group"
+            aria-label="Zone 3 schematic view mode"
+            className="grid grid-cols-3 gap-1 rounded-md border border-slate-800 bg-slate-950/90 p-0.5 text-[10.5px]"
+          >
+            {(
+              [
+                ["thermal", "Thermal"],
+                ["packaging", "To-Scale M5"],
+                ["split", "Split Both"],
+              ] as Array<[Zone3ViewMode, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={zone3View === id}
+                onClick={() => onZone3ViewChange(id)}
+                className={`rounded px-2 py-1 font-medium transition-colors ${
+                  zone3View === id
+                    ? "bg-cyan-500/20 text-cyan-100 border border-cyan-400/50"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Top 3 Non-Overlapping Optical Telemetry Chips (Hard-Cone Pointing Error vs Gaussian Capture) */}
       <div className="shrink-0 mt-2 grid grid-cols-3 gap-1.5 font-mono-num text-[11px]">
         <div
-          className={`rounded-md border px-1.5 py-1 ${
+          className={`min-w-0 rounded-md border px-1.5 py-1 ${
             regime === "OUTSIDE_CONE_THROUGHOUT"
               ? "border-rose-500/60 bg-rose-950/35"
               : regime === "SOMETIMES_INSIDE_CONE"
@@ -226,13 +270,15 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
           }`}
           title={
             optics
-              ? `Pointing bias ${formatFixed(optics.pointing_bias_deg, 1)}° ± wave pitch ${formatFixed(thetaMaxDeg, 1)}°`
-              : undefined
+              ? `Pointing error |e|: bias ${formatFixed(optics.pointing_bias_deg, 1)}° ± wave pitch ${formatFixed(thetaMaxDeg, 1)}°`
+              : "Pointing error |e| over wave cycle"
           }
         >
-          <div className="text-[10px] text-slate-400 whitespace-nowrap">Pointing Err |e|</div>
+          <div className="truncate text-[10px] text-slate-400" title="Pointing Error |e|">
+            Err |e|
+          </div>
           <div
-            className={`font-semibold ${
+            className={`truncate font-semibold ${
               regime === "OUTSIDE_CONE_THROUGHOUT"
                 ? "text-rose-200"
                 : regime === "SOMETIMES_INSIDE_CONE"
@@ -244,25 +290,45 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
               ? `${formatFixed(optics.pointing_error_min_deg, 1)}°–${formatFixed(optics.pointing_error_max_deg, 1)}°`
               : "—"}
           </div>
-          <div className="text-[9px] text-slate-400 whitespace-nowrap">
-            b={formatFixed(optics?.pointing_bias_deg, 1)}° ± {formatFixed(thetaMaxDeg, 1)}°
+          <div
+            className="truncate text-[9px] text-slate-400"
+            title={
+              optics
+                ? `Bias ${formatFixed(optics.pointing_bias_deg, 1)}° ± wave pitch ${formatFixed(thetaMaxDeg, 1)}°`
+                : undefined
+            }
+          >
+            b={formatFixed(optics?.pointing_bias_deg, 1)}° ±{formatFixed(thetaMaxDeg, 1)}°
           </div>
         </div>
-        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1">
-          <div className="text-[10px] text-slate-400 whitespace-nowrap">
-            Cone ±θ<sub>a</sub>
+        <div
+          className="min-w-0 rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1"
+          title={`Acceptance half-angle ±θ_a = ±${formatFixed(thetaAcceptDeg, 1)}° at concentration C = ${concRatio.toFixed(1)}×`}
+        >
+          <div className="truncate text-[10px] text-slate-400" title="Acceptance Cone ±θ_a">
+            Cone ±θ
           </div>
-          <div className="font-semibold text-cyan-200">±{formatFixed(thetaAcceptDeg, 1)}°</div>
-          <div className="text-[9px] text-slate-400 whitespace-nowrap">
-            C = {concRatio.toFixed(1)}×
+          <div className="truncate font-semibold text-cyan-200">
+            ±{formatFixed(thetaAcceptDeg, 1)}°
           </div>
+          <div className="truncate text-[9px] text-slate-400">C = {concRatio.toFixed(1)}×</div>
         </div>
-        <div className="rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1">
-          <div className="text-[10px] text-slate-400 whitespace-nowrap">Gaussian η̄_cap</div>
-          <div className="font-semibold text-amber-200">
+        <div
+          className="min-w-0 rounded-md border border-slate-800 bg-slate-950/75 px-1.5 py-1"
+          title="Wave-averaged Gaussian beam capture η̄_cap (256-phase erf)"
+        >
+          <div
+            className="truncate text-[10px] text-slate-400"
+            title="Wave-averaged Gaussian beam capture η̄_cap"
+          >
+            Capture η̄
+          </div>
+          <div className="truncate font-semibold text-amber-200">
             {optics ? `${(optics.wave_averaged_capture_noon * 100).toFixed(1)}%` : "—"}
           </div>
-          <div className="text-[9px] text-slate-400 whitespace-nowrap">256-phase erf</div>
+          <div className="truncate text-[9px] text-slate-400" title="256-phase erf quadrature">
+            256-pt erf
+          </div>
         </div>
       </div>
 
@@ -780,6 +846,17 @@ export function BuoySchematic({ simulation, onOpenExplainer }: BuoySchematicProp
                 : "Analytical damped harmonic pitch RAO"}
             </span>
           </span>
+          {m4RaoReferenceOnly && (
+            <span
+              className="inline-flex shrink-0 items-center rounded-full border border-sky-500/45 bg-sky-950/60 px-1.5 py-0.5 font-mono-num text-[9.5px] font-semibold text-sky-200"
+              title={
+                m4RaoReferenceReason ||
+                "DD-09: M4 pitch RAO is a reference envelope only for modified packaging/loading"
+              }
+            >
+              DD-09 Ref
+            </span>
+          )}
           {kpis?.scaling_status === "CRITICAL_GYPSUM_SCALE" && (
             <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-rose-300">
               <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />

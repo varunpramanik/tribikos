@@ -1,6 +1,8 @@
 import type {
+  FeasibilityRequest,
   HealthResponse,
   HydrodynamicROM,
+  PhysicalFeasibilityResponse,
   PresetsResponse,
   ROMStatusResponse,
   SimulateRequest,
@@ -108,6 +110,17 @@ export function postSweep(
   signal?: AbortSignal,
 ): Promise<SweepResponse> {
   return requestJson<SweepResponse>("/api/sweep", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export function postFeasibility(
+  payload: FeasibilityRequest,
+  signal?: AbortSignal,
+): Promise<PhysicalFeasibilityResponse> {
+  return requestJson<PhysicalFeasibilityResponse>("/api/feasibility", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,

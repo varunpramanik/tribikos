@@ -1132,3 +1132,280 @@ def test_cli_status_help_and_serve_single_worker(
     assert recorded["port"] == 8012
     assert recorded["workers"] == 1
     assert recorded["reload"] is False
+
+
+# ===========================================================================
+# 13. Milestone 5 — Physical Feasibility (/api/feasibility, /simulate, /sweep)
+# ===========================================================================
+def test_feasibility_endpoint_verdicts_uncertainty_and_missing_inputs(
+    client: TestClient,
+) -> None:
+    """Verify POST /api/feasibility across nominal, interval box, seal/ballast & GM fail."""
+    sd_cfg = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    # 1. San Diego Clear Summer — fixed_nominal -> PASS
+    resp_nom = client.post(
+        "/api/feasibility",
+        json={
+            "config": sd_cfg,
+            "options": {"uncertainty_mode": "fixed_nominal"},
+        },
+    )
+    assert resp_nom.status_code == 200
+    _assert_no_nan_or_inf_text(resp_nom.text)
+    d_nom = resp_nom.json()
+    assert d_nom["solve_time_ms"] > 0.0
+    assert d_nom["uncertainty_mode"] == "fixed_nominal"
+    assert d_nom["overall_verdict"] == "PASS"
+    assert d_nom["fit_check"]["verdict"] == "PASS"
+    assert d_nom["mass_balance_check"]["verdict"] == "PASS"
+    assert d_nom["stability_check"]["verdict"] == "PASS"
+    assert d_nom["areas"]["spar_receiver_fits"] is False
+    assert d_nom["areas"]["collar_receiver_radial_margin_m"] > 0.0
+    assert d_nom["m4_rao_reference_only"] is True
+    assert d_nom["top_uncertainties"] == []
+    assert len(d_nom["mass_budget"]["components_nominal"]) > 0
+    assert len(d_nom["section_geometry"]["blocks"]) > 0
+
+    # 2. San Diego Clear Summer — interval_box -> UNDETERMINED, stage_module_height_m #1
+    resp_box = client.post(
+        "/api/feasibility",
+        json={
+            "config": sd_cfg,
+            "options": {"uncertainty_mode": "interval_box"},
+        },
+    )
+    assert resp_box.status_code == 200
+    _assert_no_nan_or_inf_text(resp_box.text)
+    d_box = resp_box.json()
+    assert d_box["overall_verdict"] == "UNDETERMINED"
+    assert d_box["corner_count"] == 16384
+    assert d_box["areas"]["spar_receiver_fits"] is False
+    assert d_box["areas"]["collar_receiver_radial_margin_m"] > 0.0
+    assert d_box["m4_rao_reference_only"] is True
+    assert len(d_box["top_uncertainties"]) == 5
+    assert d_box["top_uncertainties"][0]["parameter"] == "stage_module_height_m"
+
+    # 3. Gravity loop seal (interval_box) & concrete ballast (fixed_nominal) on N=6
+    # -> FAIL & GM withheld (NOT_APPLICABLE); concrete interval_box -> UNDETERMINED & gm=None
+    for opt_override in (
+        {"stage_seal_mode": "gravity_loop_seal"},
+        {"ballast_material": "concrete", "uncertainty_mode": "fixed_nominal"},
+    ):
+        resp_fail = client.post(
+            "/api/feasibility",
+            json={"config": sd_cfg, "options": opt_override},
+        )
+        assert resp_fail.status_code == 200
+        _assert_no_nan_or_inf_text(resp_fail.text)
+        df = resp_fail.json()
+        assert df["overall_verdict"] == "FAIL", opt_override
+        assert df["stability_check"]["verdict"] == "NOT_APPLICABLE", opt_override
+        assert df["stability"]["gm_effective_m"] is None, opt_override
+
+    resp_conc_box = client.post(
+        "/api/feasibility",
+        json={"config": sd_cfg, "options": {"ballast_material": "concrete"}},
+    )
+    assert resp_conc_box.status_code == 200
+    d_cb = resp_conc_box.json()
+    assert d_cb["overall_verdict"] == "UNDETERMINED"
+    assert d_cb["stability"]["balanced_draft_nominal"] is False
+    assert d_cb["stability"]["gm_effective_m"] is None
+
+    # 4. N=1 with high ballast_z_offset_m=2.15 (fixed_nominal) -> Fit/Mass PASS, Stability FAIL
+    cfg_n1 = {**sd_cfg, "n_stages": 1}
+    resp_gm = client.post(
+        "/api/feasibility",
+        json={
+            "config": cfg_n1,
+            "options": {
+                "uncertainty_mode": "fixed_nominal",
+                "ballast_z_offset_m": 2.15,
+            },
+        },
+    )
+    assert resp_gm.status_code == 200
+    _assert_no_nan_or_inf_text(resp_gm.text)
+    d_gm = resp_gm.json()
+    assert d_gm["fit_check"]["verdict"] == "PASS"
+    assert d_gm["mass_balance_check"]["verdict"] == "PASS"
+    assert d_gm["stability_check"]["verdict"] == "FAIL"
+    assert d_gm["overall_verdict"] == "FAIL"
+    assert d_gm["stability"]["gm_uncorrected_m"] is not None
+    assert d_gm["stability"]["gm_uncorrected_m"]["nominal"] < 0.0
+
+    # 5. Missing decisive input -> UNDETERMINED with missing_inputs & withheld None scalars
+    resp_unk = client.post(
+        "/api/feasibility",
+        json={
+            "config": sd_cfg,
+            "options": {
+                "uncertainty_mode": "interval_box",
+                "unknown_inputs": ["stage_module_height_m"],
+            },
+        },
+    )
+    assert resp_unk.status_code == 200
+    _assert_no_nan_or_inf_text(resp_unk.text)
+    d_unk = resp_unk.json()
+    assert d_unk["overall_verdict"] == "UNDETERMINED"
+    assert "stage_module_height_m" in d_unk["missing_inputs"]
+    assert d_unk["top_uncertainties"] == []
+    assert d_unk["spar_spare_height_m"] is None
+    assert d_unk["spar_pre_ballast_height_m"] is None
+    mb_unk = d_unk["mass_budget"]
+    assert mb_unk["displaced_mass_kg"] > 2000.0
+    for fld in (
+        "dry_mass_kg",
+        "operating_liquid_mass_kg",
+        "unballasted_operating_mass_kg",
+        "required_ballast_mass_kg",
+        "required_ballast_volume_m3",
+        "available_ballast_volume_m3",
+        "ballast_height_m",
+        "ballast_z_cm_m",
+        "ballast_density_kg_m3",
+    ):
+        assert mb_unk[fld] is None, f"mass_budget.{fld} must be withheld as None"
+
+    # 6. Rejected-spar ghost label distinguishes gross spar (>0.68 m) vs usable bore (0.52-0.68 m)
+    ghost_gross = [
+        b["label"]
+        for b in d_nom["section_geometry"]["blocks"]
+        if b["category"] == "rejected_ghost"
+    ]
+    assert len(ghost_gross) == 1 and "gross spar" in ghost_gross[0]
+
+    resp_usable_ghost = client.post(
+        "/api/feasibility",
+        json={
+            "config": {**sd_cfg, "concentration_ratio": 7.0},
+            "options": {"uncertainty_mode": "fixed_nominal"},
+        },
+    )
+    assert resp_usable_ghost.status_code == 200
+    ghost_usable = [
+        b["label"]
+        for b in resp_usable_ghost.json()["section_geometry"]["blocks"]
+        if b["category"] == "rejected_ghost"
+    ]
+    assert len(ghost_usable) == 1 and "usable spar bore" in ghost_usable[0]
+
+
+def test_simulate_attaches_physical_feasibility_without_altering_thermal_parity(
+    client: TestClient,
+) -> None:
+    """POST /api/simulate attaches physical_feasibility with unchanged Mojo/Python thermal KPIs."""
+    sd_cfg = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+
+    r_mj = client.post(
+        "/api/simulate",
+        json={
+            "config": sd_cfg,
+            "engine": "mojo",
+            "dt_s": 300.0,
+            "feasibility_options": {"uncertainty_mode": "fixed_nominal"},
+        },
+    )
+    r_py = client.post(
+        "/api/simulate",
+        json={
+            "config": sd_cfg,
+            "engine": "python",
+            "dt_s": 300.0,
+            "feasibility_options": {"uncertainty_mode": "fixed_nominal"},
+        },
+    )
+    assert r_mj.status_code == 200
+    assert r_py.status_code == 200
+    _assert_no_nan_or_inf_text(r_mj.text)
+    _assert_no_nan_or_inf_text(r_py.text)
+
+    dm, dp = r_mj.json(), r_py.json()
+    assert dm["kpis"]["yield_liters_day"] == pytest.approx(
+        dp["kpis"]["yield_liters_day"], rel=1.0e-5
+    )
+    assert dm["physical_feasibility"]["overall_verdict"] == "PASS"
+    assert dp["physical_feasibility"]["overall_verdict"] == "PASS"
+    assert dm["physical_feasibility"]["spar_spare_height_m"] == (
+        dp["physical_feasibility"]["spar_spare_height_m"]
+    )
+
+    # Even on a thermally failed 12 m^2 run, physical_feasibility is still evaluated cleanly
+    r_fail = client.post(
+        "/api/simulate",
+        json={
+            "config": {**sd_cfg, "aperture_area_m2": 12.0},
+            "engine": "mojo",
+            "dt_s": 300.0,
+        },
+    )
+    assert r_fail.status_code == 200
+    df = r_fail.json()
+    assert df["run_completed"] is False
+    assert df["kpis"]["yield_liters_day"] is None
+    assert df["physical_feasibility"]["overall_verdict"] == "FAIL"
+
+
+def test_sweep_attaches_physical_feasibility_verdict_and_spare_height_matrices(
+    client: TestClient,
+) -> None:
+    """POST /api/sweep returns (3x2) physical feasibility grids separating thermal & physical."""
+    sd_cfg = PRESET_CONFIGS["san_diego_clear_summer"].model_dump(mode="json")
+    resp = client.post(
+        "/api/sweep",
+        json={
+            "config": sd_cfg,
+            "stages": [1, 6, 12],
+            "concentrations": [1.0, 5.0],
+            "engine": "mojo",
+            "dt_s": 120.0,
+            "feasibility_options": {"uncertainty_mode": "fixed_nominal"},
+        },
+    )
+    assert resp.status_code == 200
+    _assert_no_nan_or_inf_text(resp.text)
+    sw = resp.json()
+
+    verdicts = sw["physical_feasibility_verdict"]
+    spares = sw["physical_spare_height_nominal_m"]
+    yields = sw["yield_liters_day"]
+
+    assert len(verdicts) == 3 and all(len(row) == 2 for row in verdicts)
+    assert len(spares) == 3 and all(len(row) == 2 for row in spares)
+
+    # C = 1.0 (col 0): D_win = 1.596 m > usable collar 1.278 m -> FAIL even with positive yield
+    for row_idx in range(3):
+        assert yields[row_idx][0] is not None and yields[row_idx][0] > 0.0
+        assert verdicts[row_idx][0] == "FAIL"
+
+    # N = 12 (row 2): exceeds spar length -> FAIL even at C = 5.0 where thermal yield > 0
+    assert yields[2][1] is not None and yields[2][1] > 0.0
+    assert verdicts[2][1] == "FAIL"
+    assert spares[2][1] < 0.0
+
+    # N = 1 and N = 6 at C = 5.0 (fixed_nominal): PASS with positive spare height
+    assert verdicts[0][1] == "PASS" and spares[0][1] > 0.0
+    assert verdicts[1][1] == "PASS" and spares[1][1] > 0.0
+
+    # With unknown_inputs set, every cell verdict is UNDETERMINED and spare height is None
+    resp_unk_sw = client.post(
+        "/api/sweep",
+        json={
+            "config": sd_cfg,
+            "stages": [1, 6],
+            "concentrations": [5.0],
+            "engine": "mojo",
+            "dt_s": 120.0,
+            "feasibility_options": {
+                "uncertainty_mode": "interval_box",
+                "unknown_inputs": ["stage_module_height_m"],
+            },
+        },
+    )
+    assert resp_unk_sw.status_code == 200
+    _assert_no_nan_or_inf_text(resp_unk_sw.text)
+    sw_unk = resp_unk_sw.json()
+    assert sw_unk["physical_feasibility_verdict"] == [["UNDETERMINED"], ["UNDETERMINED"]]
+    assert sw_unk["physical_spare_height_nominal_m"] == [[None], [None]]

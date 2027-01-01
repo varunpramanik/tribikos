@@ -7,7 +7,9 @@ import {
   Droplets,
   Flame,
   Gauge,
+  HelpCircle,
   Loader2,
+  Ruler,
   ShieldAlert,
   Sparkles,
   Zap,
@@ -15,6 +17,7 @@ import {
 import type {
   EngineName,
   HealthResponse,
+  PhysicalFeasibilityResponse,
   PresetItem,
   ScalingStatus,
   SimulateResponse,
@@ -35,6 +38,7 @@ interface TopHeaderProps {
   activePresetId: string | null;
   onSelectPreset: (preset: PresetItem) => void;
   simulation: SimulateResponse | null;
+  feasibility: PhysicalFeasibilityResponse | null;
   isLoading: boolean;
   isSlowSolve: boolean;
   isBenchmarking: boolean;
@@ -63,6 +67,7 @@ export function TopHeader({
   activePresetId,
   onSelectPreset,
   simulation,
+  feasibility,
   isLoading,
   isSlowSolve,
   isBenchmarking,
@@ -253,6 +258,35 @@ export function TopHeader({
         </div>
 
         <div className="flex items-center gap-2 min-h-[22px]">
+          {feasibility && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono-num text-[11px] font-semibold ${
+                feasibility.overall_verdict === "PASS"
+                  ? "border-emerald-500/50 bg-emerald-950/60 text-emerald-200"
+                  : feasibility.overall_verdict === "FAIL"
+                    ? "border-rose-500/60 bg-rose-950/65 text-rose-200"
+                    : "border-amber-500/55 bg-amber-950/65 text-amber-200"
+              }`}
+              title={
+                feasibility.spar_spare_height_m !== null
+                  ? `M5 Physical Packaging & Stability (separate from thermal yield): ${feasibility.first_failing_reason} | Spare H = ${feasibility.spar_spare_height_m.nominal.toFixed(2)} m`
+                  : `M5 Physical Packaging & Stability (separate from thermal yield): ${feasibility.first_failing_reason} | Unknown input (${feasibility.missing_inputs.join(", ")})`
+              }
+            >
+              <Ruler className="h-3 w-3" aria-hidden="true" />
+              <span>M5 Physical:</span>
+              {feasibility.overall_verdict === "PASS" && (
+                <CheckCircle2 className="h-3 w-3 text-emerald-300" aria-hidden="true" />
+              )}
+              {feasibility.overall_verdict === "FAIL" && (
+                <ShieldAlert className="h-3 w-3 text-rose-300" aria-hidden="true" />
+              )}
+              {feasibility.overall_verdict === "UNDETERMINED" && (
+                <HelpCircle className="h-3 w-3 text-amber-300" aria-hidden="true" />
+              )}
+              <span>{feasibility.overall_verdict}</span>
+            </span>
+          )}
           {isLoading && (
             <div
               role="status"
